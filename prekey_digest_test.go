@@ -271,7 +271,7 @@ func TestPreKeyDigestMismatchUploadsDespiteRecentUpload(t *testing.T) {
 			return iqResult(node, d.node(cli))
 		}
 		if _, ok := node.GetOptionalChildByTag("count"); ok {
-			return iqResult(node, waBinary.Node{Tag: "count", Attrs: waBinary.Attrs{"value": strconv.Itoa(WantedPreKeyCount)}})
+			return iqResult(node, waBinary.Node{Tag: "count", Attrs: waBinary.Attrs{"value": strconv.Itoa(wantedLocalPreKeyCount)}})
 		}
 		return iqResult(node)
 	})

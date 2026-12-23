@@ -272,19 +272,23 @@ func (int *DangerousInternalClient) DownloadEncryptedMedia(ctx context.Context, 
 }
 
 func (int *DangerousInternalClient) DownloadAndDecryptToFile(ctx context.Context, url string, mediaKey []byte, appInfo MediaType, fileEncSHA256, fileSHA256 []byte, file File) error {
-	return int.c.downloadAndDecryptToFile(ctx, url, mediaKey, appInfo, fileEncSHA256, fileSHA256, file)
+	_, err := int.c.downloadAndDecryptToFile(ctx, url, mediaKey, appInfo, fileEncSHA256, fileSHA256, file)
+	return err
 }
 
 func (int *DangerousInternalClient) DownloadPossiblyEncryptedMediaWithRetriesToFile(ctx context.Context, url string, checksum []byte, file File) (mac []byte, err error) {
-	return int.c.downloadPossiblyEncryptedMediaWithRetriesToFile(ctx, url, checksum, file)
+	mac, _, err = int.c.downloadPossiblyEncryptedMediaWithRetriesToFile(ctx, url, checksum, file)
+	return
 }
 
 func (int *DangerousInternalClient) DownloadMediaToFile(ctx context.Context, url string, file io.Writer) (int64, []byte, error) {
-	return int.c.downloadMediaToFile(ctx, url, file)
+	size, hash, _, err := int.c.downloadMediaToFile(ctx, url, file)
+	return size, hash, err
 }
 
 func (int *DangerousInternalClient) DownloadEncryptedMediaToFile(ctx context.Context, url string, checksum []byte, file File) ([]byte, error) {
-	return int.c.downloadEncryptedMediaToFile(ctx, url, checksum, file)
+	mac, _, err := int.c.downloadEncryptedMediaToFile(ctx, url, checksum, file)
+	return mac, err
 }
 
 func (int *DangerousInternalClient) SendGroupIQ(ctx context.Context, iqType infoQueryType, jid types.JID, content waBinary.Node) (*waBinary.Node, error) {
@@ -345,6 +349,10 @@ func (int *DangerousInternalClient) KeepAliveLoop(ctx, connCtx context.Context) 
 
 func (int *DangerousInternalClient) SendKeepAlive(ctx context.Context) (isSuccess, shouldContinue bool) {
 	return int.c.sendKeepAlive(ctx)
+}
+
+func (int *DangerousInternalClient) IsKeepAliveNode(node *waBinary.Node) bool {
+	return int.c.isKeepAliveNode(node)
 }
 
 func (int *DangerousInternalClient) RefreshMediaConn(ctx context.Context, force bool) (*MediaConn, error) {
@@ -545,6 +553,10 @@ func (int *DangerousInternalClient) HandlePictureNotification(ctx context.Contex
 
 func (int *DangerousInternalClient) HandleDeviceNotification(ctx context.Context, node *waBinary.Node) {
 	int.c.handleDeviceNotification(ctx, node)
+}
+
+func (int *DangerousInternalClient) HandleFBCallNotification(ctx context.Context, node *waBinary.Node) bool {
+	return int.c.handleFBCallNotification(ctx, node)
 }
 
 func (int *DangerousInternalClient) HandleFBDeviceNotification(ctx context.Context, node *waBinary.Node) {
@@ -803,8 +815,12 @@ func (int *DangerousInternalClient) ClearDelayedMessageRequests() {
 	int.c.clearDelayedMessageRequests()
 }
 
-func (int *DangerousInternalClient) SendRetryReceipt(ctx context.Context, node *waBinary.Node, info *types.MessageInfo, forceIncludeIdentity bool) {
-	int.c.sendRetryReceipt(ctx, node, info, forceIncludeIdentity)
+func (int *DangerousInternalClient) SendRetryReceipt(ctx context.Context, node *waBinary.Node, info *types.MessageInfo, forceIncludeIdentity bool, reason ...int) {
+	code := RetryReasonUnknownError
+	if len(reason) > 0 {
+		code = reason[0]
+	}
+	int.c.sendRetryReceipt(ctx, node, info, forceIncludeIdentity, code)
 }
 
 func (int *DangerousInternalClient) SendNewsletter(ctx context.Context, to types.JID, id types.MessageID, message *waE2E.Message, mediaID string, timings *MessageDebugTimings) ([]byte, error) {

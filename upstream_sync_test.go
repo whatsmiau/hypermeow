@@ -214,10 +214,15 @@ func TestUpstreamGroupPermissionsRetainBoundedCache(t *testing.T) {
 		JID: last, Promote: []types.JID{member}, Demote: []types.JID{admin},
 		Announce: &types.GroupAnnounce{IsAnnounce: false},
 	})
+	if !cached.ReadOnly || !slices.Equal(cached.Admins, []types.JID{admin}) {
+		t.Fatal("group notification mutated an earlier snapshot")
+	}
+	cached = cli.groupCache[last]
 	if cached.ReadOnly || !slices.Equal(cached.Admins, []types.JID{member}) {
 		t.Fatal("group permission changes were not applied to the bounded cache")
 	}
 	cli.updateGroupParticipantCache(&events.GroupInfo{JID: last, Leave: []types.JID{member}})
+	cached = cli.groupCache[last]
 	if slices.Contains(cached.Members, member) || slices.Contains(cached.Admins, member) {
 		t.Fatal("leaving participant retained group send permissions")
 	}

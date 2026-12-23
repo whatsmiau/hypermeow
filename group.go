@@ -9,11 +9,14 @@ package whatsmeow
 import (
 	"cmp"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"go.mau.fi/util/exslices"
+	"go.mau.fi/util/random"
 
 	waBinary "github.com/polymorfa/hypermeow/binary"
 	"github.com/polymorfa/hypermeow/store"
@@ -22,6 +25,116 @@ import (
 )
 
 const InviteLinkPrefix = "https://chat.whatsapp.com/"
+
+// generateCommunityDescriptionID generates the legacy message ID format that
+// WhatsApp Web uses when updating community descriptions.
+func generateCommunityDescriptionID() types.MessageID {
+	return WebMessageIDPrefix + strings.ToUpper(hex.EncodeToString(random.Bytes(18)))
+}
+
+func buildGroupDescriptionNode(description, previousID string, newID types.MessageID) waBinary.Node {
+	attrs := waBinary.Attrs{}
+	var content any
+	if description != "" {
+		attrs["id"] = newID
+		content = []waBinary.Node{{
+			Tag:     "body",
+			Content: []byte(description),
+		}}
+	} else {
+		attrs["delete"] = "true"
+	}
+	if previousID != "" {
+		attrs["prev"] = previousID
+	}
+	return waBinary.Node{
+		Tag:     "description",
+		Attrs:   attrs,
+		Content: content,
+	}
+}
+
+type groupDescriptionClient interface {
+	getGroupInfo(context.Context, types.JID, bool) (*types.GroupInfo, error)
+	sendGroupIQ(context.Context, infoQueryType, types.JID, waBinary.Node) (*waBinary.Node, error)
+	GenerateMessageID() types.MessageID
+}
+
+func resolveGroupDescriptionTarget(ctx context.Context, cli groupDescriptionClient, requestedJID types.JID) (types.JID, *types.GroupInfo, error) {
+	requestedInfo, err := cli.getGroupInfo(ctx, requestedJID, false)
+	if err != nil {
+		return types.EmptyJID, nil, fmt.Errorf("failed to get group info for description target %s: %w", requestedJID, err)
+	}
+	if !requestedInfo.IsDefaultSubGroup {
+		return requestedJID, requestedInfo, nil
+	}
+	if requestedInfo.LinkedParentJID.IsEmpty() {
+		return types.EmptyJID, nil, fmt.Errorf("community announcement group %s has no linked parent", requestedJID)
+	}
+
+	parentJID := requestedInfo.LinkedParentJID
+	parentInfo, err := cli.getGroupInfo(ctx, parentJID, false)
+	if err != nil {
+		return types.EmptyJID, nil, fmt.Errorf("failed to get parent community info %s for announcement group %s: %w", parentJID, requestedJID, err)
+	}
+	if !parentInfo.IsParent {
+		return types.EmptyJID, nil, fmt.Errorf("linked parent %s of community announcement group %s is not a community parent", parentJID, requestedJID)
+	}
+	return parentJID, parentInfo, nil
+}
+
+func generateGroupDescriptionID(cli groupDescriptionClient, groupInfo *types.GroupInfo, description string) types.MessageID {
+	if description == "" {
+		return ""
+	}
+	if groupInfo.IsParent {
+		return generateCommunityDescriptionID()
+	}
+	return cli.GenerateMessageID()
+}
+
+func isIQErrorCode(err error, code int) bool {
+	var iqErr *IQError
+	return errors.As(err, &iqErr) && iqErr.Code == code
+}
+
+func setGroupDescription(ctx context.Context, cli groupDescriptionClient, requestedJID types.JID, description string) error {
+	targetJID, targetInfo, err := resolveGroupDescriptionTarget(ctx, cli, requestedJID)
+	if err != nil {
+		return err
+	}
+	if targetInfo.Topic == description {
+		return nil
+	}
+
+	newID := generateGroupDescriptionID(cli, targetInfo, description)
+	content := buildGroupDescriptionNode(description, targetInfo.TopicID, newID)
+	_, err = cli.sendGroupIQ(ctx, iqSet, targetJID, content)
+	if err == nil {
+		return nil
+	}
+	if !isIQErrorCode(err, 409) {
+		return fmt.Errorf("failed to update description for %s: %w", targetJID, err)
+	}
+
+	refreshedInfo, refreshErr := cli.getGroupInfo(ctx, targetJID, false)
+	if refreshErr != nil {
+		return fmt.Errorf("failed to refresh group info for %s after description conflict (%v): %w", targetJID, err, refreshErr)
+	}
+	if targetInfo.IsParent && !refreshedInfo.IsParent {
+		return fmt.Errorf("resolved community parent %s is no longer marked as a parent", targetJID)
+	}
+	if refreshedInfo.Topic == description {
+		return nil
+	}
+
+	newID = generateGroupDescriptionID(cli, refreshedInfo, description)
+	content = buildGroupDescriptionNode(description, refreshedInfo.TopicID, newID)
+	if _, retryErr := cli.sendGroupIQ(ctx, iqSet, targetJID, content); retryErr != nil {
+		return fmt.Errorf("failed to update description for %s after refreshing conflict: %w", targetJID, retryErr)
+	}
+	return nil
+}
 
 func (cli *Client) sendGroupIQ(ctx context.Context, iqType infoQueryType, jid types.JID, content waBinary.Node) (*waBinary.Node, error) {
 	return cli.sendIQ(ctx, infoQuery{
@@ -38,12 +151,16 @@ type ReqCreateGroup struct {
 	Name string
 	// You don't need to include your own JID in the participants array, the WhatsApp servers will add it implicitly.
 	Participants []types.JID
+	// Description is included atomically when creating a community parent.
+	// Normal groups should continue using SetGroupDescription after creation.
+	Description string
 
 	types.GroupEphemeral
 	types.GroupAnnounce
 	types.GroupLocked
 	types.GroupMembershipApprovalMode
-	MemberAddMode types.GroupMemberAddMode
+	MemberAddMode               types.GroupMemberAddMode
+	MemberShareGroupHistoryMode types.GroupMemberShareGroupHistoryMode
 	// Set IsParent to true to create a community instead of a normal group.
 	// When creating a community, the linked announcement group will be created automatically by the server.
 	types.GroupParent
@@ -51,16 +168,76 @@ type ReqCreateGroup struct {
 	types.GroupLinkedParent
 }
 
+func appendCreateGroupSettings(nodes []waBinary.Node, req ReqCreateGroup) []waBinary.Node {
+	if req.IsParent {
+		if req.Description != "" {
+			nodes = append(nodes, buildGroupDescriptionNode(req.Description, "", generateCommunityDescriptionID()))
+		}
+		if req.DefaultMembershipApprovalMode == "" {
+			req.DefaultMembershipApprovalMode = "request_required"
+		}
+		nodes = append(nodes, waBinary.Node{
+			Tag: "parent",
+			Attrs: waBinary.Attrs{
+				"default_membership_approval_mode": req.DefaultMembershipApprovalMode,
+			},
+		})
+	} else {
+		nodes = append(nodes, waBinary.Node{
+			Tag:     "member_add_mode",
+			Content: string(cmp.Or(req.MemberAddMode, types.GroupMemberAddModeAllMember)),
+		}, waBinary.Node{
+			Tag:     "member_share_group_history_mode",
+			Content: string(cmp.Or(req.MemberShareGroupHistoryMode, types.GroupMemberShareGroupHistoryModeAllMember)),
+		})
+		if !req.LinkedParentJID.IsEmpty() {
+			nodes = append(nodes, waBinary.Node{
+				Tag:   "linked_parent",
+				Attrs: waBinary.Attrs{"jid": req.LinkedParentJID},
+			})
+		}
+	}
+	if req.IsLocked {
+		nodes = append(nodes, waBinary.Node{Tag: "locked"})
+	}
+	if req.IsAnnounce {
+		nodes = append(nodes, waBinary.Node{Tag: "announcement"})
+	}
+	if req.IsParent {
+		return nodes
+	}
+	if req.IsEphemeral {
+		nodes = append(nodes, waBinary.Node{
+			Tag: "ephemeral",
+			Attrs: waBinary.Attrs{
+				"expiration": req.DisappearingTimer,
+				"trigger":    "1", // TODO what's this?
+			},
+		})
+	} else {
+		nodes = append(nodes, waBinary.Node{
+			Tag:   "ephemeral",
+			Attrs: waBinary.Attrs{"expiration": 0},
+		})
+	}
+	approvalState := "off"
+	if req.IsJoinApprovalRequired {
+		approvalState = "on"
+	}
+	return append(nodes, waBinary.Node{
+		Tag: "membership_approval_mode",
+		Content: []waBinary.Node{{
+			Tag:   "group_join",
+			Attrs: waBinary.Attrs{"state": approvalState},
+		}},
+	})
+}
+
 // CreateGroup creates a group on WhatsApp with the given name and participants.
 //
 // See ReqCreateGroup for parameters.
 func (cli *Client) CreateGroup(ctx context.Context, req ReqCreateGroup) (*types.GroupInfo, error) {
-	participantNodes := make([]waBinary.Node, len(req.Participants), len(req.Participants)+1)
-	// TODO member_share_group_history_mode
-	participantNodes = append(participantNodes, waBinary.Node{
-		Tag:     "member_add_mode",
-		Content: string(cmp.Or(req.MemberAddMode, types.GroupMemberAddModeAllMember)),
-	})
+	participantNodes := make([]waBinary.Node, len(req.Participants), len(req.Participants)+7)
 	for i, participant := range req.Participants {
 		participant = participant.ToNonAD()
 		var participantPN types.JID
@@ -89,53 +266,7 @@ func (cli *Client) CreateGroup(ctx context.Context, req ReqCreateGroup) (*types.
 			}}
 		}
 	}
-	if req.IsParent {
-		if req.DefaultMembershipApprovalMode == "" {
-			req.DefaultMembershipApprovalMode = "request_required"
-		}
-		participantNodes = append(participantNodes, waBinary.Node{
-			Tag: "parent",
-			Attrs: waBinary.Attrs{
-				"default_membership_approval_mode": req.DefaultMembershipApprovalMode,
-			},
-		})
-	} else if !req.LinkedParentJID.IsEmpty() {
-		participantNodes = append(participantNodes, waBinary.Node{
-			Tag:   "linked_parent",
-			Attrs: waBinary.Attrs{"jid": req.LinkedParentJID},
-		})
-	}
-	if req.IsLocked {
-		participantNodes = append(participantNodes, waBinary.Node{Tag: "locked"})
-	}
-	if req.IsAnnounce {
-		participantNodes = append(participantNodes, waBinary.Node{Tag: "announcement"})
-	}
-	if req.IsEphemeral {
-		participantNodes = append(participantNodes, waBinary.Node{
-			Tag: "ephemeral",
-			Attrs: waBinary.Attrs{
-				"expiration": req.DisappearingTimer,
-				"trigger":    "1", // TODO what's this?
-			},
-		})
-	} else {
-		participantNodes = append(participantNodes, waBinary.Node{
-			Tag:   "ephemeral",
-			Attrs: waBinary.Attrs{"expiration": 0},
-		})
-	}
-	approvalState := "off"
-	if req.IsJoinApprovalRequired {
-		approvalState = "on"
-	}
-	participantNodes = append(participantNodes, waBinary.Node{
-		Tag: "membership_approval_mode",
-		Content: []waBinary.Node{{
-			Tag:   "group_join",
-			Attrs: waBinary.Attrs{"state": approvalState},
-		}},
-	})
+	participantNodes = appendCreateGroupSettings(participantNodes, req)
 	createAttrs := waBinary.Attrs{}
 	if req.Name != "" {
 		createAttrs["subject"] = req.Name
@@ -209,6 +340,10 @@ const (
 
 // UpdateGroupParticipants can be used to add, remove, promote and demote members in a WhatsApp group.
 func (cli *Client) UpdateGroupParticipants(ctx context.Context, jid types.JID, participantChanges []types.JID, action ParticipantChange) ([]types.GroupParticipant, error) {
+	return cli.updateGroupParticipants(ctx, jid, participantChanges, action, nil)
+}
+
+func (cli *Client) updateGroupParticipants(ctx context.Context, jid types.JID, participantChanges []types.JID, action ParticipantChange, actionAttrs waBinary.Attrs) ([]types.GroupParticipant, error) {
 	content := make([]waBinary.Node, len(participantChanges))
 	for i, participantJID := range participantChanges {
 		content[i] = waBinary.Node{
@@ -237,6 +372,7 @@ func (cli *Client) UpdateGroupParticipants(ctx context.Context, jid types.JID, p
 	}
 	resp, err := cli.sendGroupIQ(ctx, iqSet, jid, waBinary.Node{
 		Tag:     string(action),
+		Attrs:   actionAttrs,
 		Content: content,
 	})
 	if err != nil {
@@ -253,6 +389,68 @@ func (cli *Client) UpdateGroupParticipants(ctx context.Context, jid types.JID, p
 	}
 	cli.storeContactUsernamesBestEffort(ctx, groupParticipantUsernames(participants))
 	return participants, nil
+}
+
+type communityParticipantUpdater interface {
+	GetSubGroups(context.Context, types.JID) ([]*types.GroupLinkTarget, error)
+	updateGroupParticipants(context.Context, types.JID, []types.JID, ParticipantChange, waBinary.Attrs) ([]types.GroupParticipant, error)
+}
+
+func updateCommunityParticipants(ctx context.Context, cli communityParticipantUpdater, community types.JID, participantChanges []types.JID, action ParticipantChange) ([]types.GroupParticipant, error) {
+	target := community
+	var actionAttrs waBinary.Attrs
+
+	switch action {
+	case ParticipantChangeAdd:
+		subGroups, err := cli.GetSubGroups(ctx, community)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get announcement group for community %s: %w", community, err)
+		}
+		for _, subGroup := range subGroups {
+			if subGroup != nil && subGroup.IsDefaultSubGroup && !subGroup.JID.IsEmpty() {
+				target = subGroup.JID
+				break
+			}
+		}
+		if target == community {
+			return nil, fmt.Errorf("community %s has no announcement group", community)
+		}
+	case ParticipantChangeRemove:
+		actionAttrs = waBinary.Attrs{"linked_groups": "true"}
+	}
+
+	return cli.updateGroupParticipants(ctx, target, participantChanges, action, actionAttrs)
+}
+
+// UpdateCommunityParticipants can be used to add, remove, promote and demote members in a community.
+// The community parameter must be the parent community JID. Adds are sent to the announcement group,
+// while removals, promotions and demotions are sent to the parent. Removals also apply to linked groups.
+func (cli *Client) UpdateCommunityParticipants(ctx context.Context, community types.JID, participantChanges []types.JID, action ParticipantChange) ([]types.GroupParticipant, error) {
+	return updateCommunityParticipants(ctx, cli, community, participantChanges, action)
+}
+
+type communityAwareParticipantUpdater interface {
+	getCachedGroupData(context.Context, types.JID) (*groupMetaCache, error)
+	UpdateGroupParticipants(context.Context, types.JID, []types.JID, ParticipantChange) ([]types.GroupParticipant, error)
+	UpdateCommunityParticipants(context.Context, types.JID, []types.JID, ParticipantChange) ([]types.GroupParticipant, error)
+}
+
+func updateGroupParticipantsWithCommunity(ctx context.Context, cli communityAwareParticipantUpdater, jid types.JID, participantChanges []types.JID, action ParticipantChange) ([]types.GroupParticipant, error) {
+	groupData, err := cli.getCachedGroupData(ctx, jid)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get group metadata before updating participants in %s: %w", jid, err)
+	}
+	if groupData.CommunityParent {
+		return cli.UpdateCommunityParticipants(ctx, jid, participantChanges, action)
+	}
+	return cli.UpdateGroupParticipants(ctx, jid, participantChanges, action)
+}
+
+// UpdateGroupParticipantsWithCommunity updates participants in a group or community parent.
+// Community parent JIDs use the community-specific protocol, while ordinary groups and linked
+// groups retain the behavior of UpdateGroupParticipants. Cached metadata is used when available.
+func (cli *Client) UpdateGroupParticipantsWithCommunity(ctx context.Context, jid types.JID, participantChanges []types.JID, action ParticipantChange) ([]types.GroupParticipant, error) {
+	return updateGroupParticipantsWithCommunity(ctx, cli, jid, participantChanges, action)
 }
 
 // GetGroupRequestParticipants gets the list of participants that have requested to join the group.
@@ -676,6 +874,8 @@ func (cli *Client) cacheGroupInfo(groupInfo *types.GroupInfo, lock bool) ([]stor
 		AddressingMode:             groupInfo.AddressingMode,
 		ReadOnly:                   groupInfo.IsAnnounce,
 		CommunityAnnouncementGroup: groupInfo.IsAnnounce && groupInfo.IsDefaultSubGroup,
+		CommunityParent:            groupInfo.IsParent,
+		DisappearingTimer:          groupInfo.DisappearingTimer,
 		Members:                    participants,
 		Admins:                     admins,
 	}, maxGroupCacheEntries)
@@ -856,6 +1056,8 @@ func (cli *Client) parseGroupNode(groupNode *waBinary.Node) (*types.GroupInfo, e
 		case "parent":
 			group.IsParent = true
 			group.DefaultMembershipApprovalMode = childAG.OptionalString("default_membership_approval_mode")
+		case "allow_non_admin_sub_group_creation":
+			group.AllowNonAdminSubGroupCreation = true
 		case "incognito":
 			group.IsIncognito = true
 		case "membership_approval_mode":
@@ -1101,17 +1303,23 @@ func (cli *Client) parseGroupChange(node *waBinary.Node) (*events.GroupInfo, []s
 
 func (cli *Client) updateGroupParticipantCache(evt *events.GroupInfo) {
 	// TODO can the addressing mode change here?
-	if len(evt.Join) == 0 && len(evt.Leave) == 0 && len(evt.Promote) == 0 && len(evt.Demote) == 0 && evt.Announce == nil {
+	if len(evt.Join) == 0 && len(evt.Leave) == 0 && len(evt.Promote) == 0 && len(evt.Demote) == 0 && evt.Announce == nil && evt.Ephemeral == nil {
 		return
 	}
 	cli.groupCacheLock.Lock()
 	defer cli.groupCacheLock.Unlock()
-	cached, ok := cli.groupCache[evt.JID]
-	if !ok {
+	cached := cli.groupCache[evt.JID].clone()
+	if cached == nil {
 		return
 	}
 	if evt.Announce != nil {
 		cached.ReadOnly = evt.Announce.IsAnnounce
+	}
+	if evt.Ephemeral != nil {
+		cached.DisappearingTimer = 0
+		if evt.Ephemeral.IsEphemeral {
+			cached.DisappearingTimer = evt.Ephemeral.DisappearingTimer
+		}
 	}
 	for _, jid := range evt.Join {
 		if !slices.Contains(cached.Members, jid) {
@@ -1130,6 +1338,7 @@ func (cli *Client) updateGroupParticipantCache(evt *events.GroupInfo) {
 	for _, jid := range evt.Demote {
 		cached.Admins = exslices.FastDeleteItem(cached.Admins, jid)
 	}
+	cli.groupCache[evt.JID] = cached
 }
 
 func (cli *Client) parseGroupNotificationWithUsernames(node *waBinary.Node) (any, []store.LIDMapping, []store.RedactedPhoneEntry, []store.ContactUsernameEntry, error) {
@@ -1191,7 +1400,33 @@ func (cli *Client) SetGroupMemberAddMode(ctx context.Context, jid types.JID, mod
 	return err
 }
 
-// Deprecated: duplicate of SetGroupTopic
+type communityGroupAddModeClient interface {
+	sendGroupIQ(context.Context, infoQueryType, types.JID, waBinary.Node) (*waBinary.Node, error)
+}
+
+func setCommunityGroupAddMode(ctx context.Context, cli communityGroupAddModeClient, jid types.JID, mode types.CommunityGroupAddMode) error {
+	tag := "not_allow_non_admin_sub_group_creation"
+	switch mode {
+	case types.CommunityGroupAddModeAdmin:
+	case types.CommunityGroupAddModeAllMember:
+		tag = "allow_non_admin_sub_group_creation"
+	default:
+		return errors.New("invalid mode, must be 'admin_add' or 'all_member_add'")
+	}
+
+	_, err := cli.sendGroupIQ(ctx, iqSet, jid, waBinary.Node{Tag: tag})
+	return err
+}
+
+// SetCommunityGroupAddMode controls whether non-admin community members can add subgroups.
+func (cli *Client) SetCommunityGroupAddMode(ctx context.Context, jid types.JID, mode types.CommunityGroupAddMode) error {
+	return setCommunityGroupAddMode(ctx, cli, jid, mode)
+}
+
+// SetGroupDescription updates the group description. If jid is the default
+// announcement group of a community, the description is updated on its parent.
 func (cli *Client) SetGroupDescription(ctx context.Context, jid types.JID, description string) error {
-	return cli.SetGroupTopic(ctx, jid, "", "", description)
+	cli.groupDescriptionLock.Lock()
+	defer cli.groupDescriptionLock.Unlock()
+	return setGroupDescription(ctx, cli, jid, description)
 }

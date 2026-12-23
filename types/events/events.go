@@ -93,6 +93,13 @@ type PairPasskeyConfirmation struct {
 	SkipHandoffUX bool
 }
 
+// PairCodeRefresh is emitted when the primary device asks the companion to refresh the pairing code.
+// The client should call Client.PairPhone again (with showPushNotification=false) to get a new code,
+// or let the user request a new code manually if ForceManualRefresh is true.
+type PairCodeRefresh struct {
+	ForceManualRefresh bool
+}
+
 // QRScannedWithoutMultidevice is emitted when the pairing QR code is scanned, but the phone didn't have multidevice enabled.
 // The same QR code can still be scanned after this event, which means the user can just be told to enable multidevice and re-scan the code.
 type QRScannedWithoutMultidevice struct{}
@@ -295,8 +302,9 @@ const (
 type UnavailableType string
 
 const (
-	UnavailableTypeUnknown  UnavailableType = ""
-	UnavailableTypeViewOnce UnavailableType = "view_once"
+	UnavailableTypeUnknown    UnavailableType = ""
+	UnavailableTypeViewOnce   UnavailableType = "view_once"
+	UnavailableTypeSenderDrop UnavailableType = "sender_drop"
 )
 
 // RemoteMessage is emitted by a client whose Signal keys are remote (see
@@ -369,9 +377,13 @@ type Message struct {
 	IsViewOnceV2Extension bool // True if the message was unwrapped from a ViewOnceMessageV2Extension
 	IsDocumentWithCaption bool // True if the message was unwrapped from a DocumentWithCaptionMessage
 	IsLottieSticker       bool // True if the message was unwrapped from a LottieStickerMessage
+	IsAudioSticker        bool // True if the message was unwrapped from an AudioStickerMessage
+	IsGroupMentioned      bool // True if the message was unwrapped from a GroupMentionedMessage
+	IsBotForwarded        bool // True if the message was unwrapped from a BotForwardedMessage
 	IsBotInvoke           bool // True if the message was unwrapped from a BotInvokeMessage
 	IsEdit                bool // True if the message was unwrapped from an EditedMessage
 	IsAssociatedChild     bool // True if the message was unwrapped from an AssociatedChildMessage; the association stays in MessageContextInfo
+	IsSpoiler             bool // True if the message was unwrapped from a SpoilerMessage
 
 	// If this event was parsed from a WebMessageInfo (i.e. from a history sync or unavailable message request), the source data is here.
 	SourceWebMsg *waWeb.WebMessageInfo
@@ -414,65 +426,14 @@ func (evt *FBMessage) GetArmadillo() *waArmadilloApplication.Armadillo {
 	return nil
 }
 
+// UnwrapMessage returns the innermost message without modifying the input protobuf.
+func UnwrapMessage(rawMessage *waE2E.Message) *waE2E.Message {
+	return unwrapRawMessage(&Message{RawMessage: rawMessage})
+}
+
 // UnwrapRaw fills the Message, IsEphemeral and IsViewOnce fields based on the raw message in the RawMessage field.
 func (evt *Message) UnwrapRaw() *Message {
-	evt.Message = evt.RawMessage
-	if evt.Message.GetDeviceSentMessage().GetMessage() != nil {
-		evt.Info.DeviceSentMeta = &types.DeviceSentMeta{
-			DestinationJID: evt.Message.GetDeviceSentMessage().GetDestinationJID(),
-			Phash:          evt.Message.GetDeviceSentMessage().GetPhash(),
-		}
-		evt.Message = evt.Message.GetDeviceSentMessage().GetMessage()
-	}
-	if evt.Message.GetBotInvokeMessage().GetMessage() != nil {
-		evt.Message = evt.Message.GetBotInvokeMessage().GetMessage()
-		evt.IsBotInvoke = true
-	}
-	if child := evt.Message.GetGroupStatusMessageV2().GetMessage(); child != nil {
-		evt.Info.IsGroupStatus = evt.Info.Chat.Server == types.GroupServer
-		evt.Message = child
-	}
-	if evt.Message.GetEphemeralMessage().GetMessage() != nil {
-		evt.Message = evt.Message.GetEphemeralMessage().GetMessage()
-		evt.IsEphemeral = true
-	}
-	// WhatsApp Web opens associatedChildMessage as a future-proof wrapper
-	// (WAWebFutureproofProtoUtils maybeGetFutureproofMessage). The sender puts
-	// messageAssociation on the outer message, so the wrapper's
-	// MessageContextInfo is overlaid onto the child's, wrapper fields winning
-	// (WAWebE2EProtoParser parseFutureproofMessageProto spreads
-	// {...child.messageContextInfo, ...wrapper.messageContextInfo}).
-	if child := evt.Message.GetAssociatedChildMessage().GetMessage(); child != nil {
-		evt.Message = unwrapAssociatedChild(child, evt.Message.GetMessageContextInfo())
-		evt.IsAssociatedChild = true
-	}
-	if evt.Message.GetViewOnceMessage().GetMessage() != nil {
-		evt.Message = evt.Message.GetViewOnceMessage().GetMessage()
-		evt.IsViewOnce = true
-	}
-	if evt.Message.GetViewOnceMessageV2().GetMessage() != nil {
-		evt.Message = evt.Message.GetViewOnceMessageV2().GetMessage()
-		evt.IsViewOnce = true
-		evt.IsViewOnceV2 = true
-	}
-	if evt.Message.GetViewOnceMessageV2Extension().GetMessage() != nil {
-		evt.Message = evt.Message.GetViewOnceMessageV2Extension().GetMessage()
-		evt.IsViewOnce = true
-		evt.IsViewOnceV2 = true
-		evt.IsViewOnceV2Extension = true
-	}
-	if evt.Message.GetLottieStickerMessage().GetMessage() != nil {
-		evt.Message = evt.Message.GetLottieStickerMessage().GetMessage()
-		evt.IsLottieSticker = true
-	}
-	if evt.Message.GetDocumentWithCaptionMessage().GetMessage() != nil {
-		evt.Message = evt.Message.GetDocumentWithCaptionMessage().GetMessage()
-		evt.IsDocumentWithCaption = true
-	}
-	if evt.Message.GetEditedMessage().GetMessage() != nil {
-		evt.Message = evt.Message.GetEditedMessage().GetMessage()
-		evt.IsEdit = true
-	}
+	unwrapRawMessage(evt)
 	if evt.Message != nil && evt.RawMessage != nil && evt.Message.MessageContextInfo == nil && evt.RawMessage.MessageContextInfo != nil {
 		evt.Message.MessageContextInfo = evt.RawMessage.MessageContextInfo
 	}
@@ -498,6 +459,74 @@ func unwrapAssociatedChild(child *waE2E.Message, wrapperCtx *waE2E.MessageContex
 		return true
 	})
 	return child
+}
+
+func unwrapRawMessage(evt *Message) *waE2E.Message {
+	evt.Message = evt.RawMessage
+	for evt.Message != nil {
+		current := evt.Message
+		switch {
+		case evt.Message.GetDeviceSentMessage().GetMessage() != nil:
+			evt.Info.DeviceSentMeta = &types.DeviceSentMeta{
+				DestinationJID: evt.Message.GetDeviceSentMessage().GetDestinationJID(),
+				Phash:          evt.Message.GetDeviceSentMessage().GetPhash(),
+			}
+			evt.Message = evt.Message.GetDeviceSentMessage().GetMessage()
+		case evt.Message.GetBotInvokeMessage().GetMessage() != nil:
+			evt.Message = evt.Message.GetBotInvokeMessage().GetMessage()
+			evt.IsBotInvoke = true
+		case current.GetGroupStatusMessageV2().GetMessage() != nil:
+			if evt.Info.Chat.Server == types.GroupServer {
+				evt.Info.IsGroupStatus = true
+			}
+			evt.Message = current.GetGroupStatusMessageV2().GetMessage()
+		case current.GetAssociatedChildMessage().GetMessage() != nil:
+			evt.Message = unwrapAssociatedChild(current.GetAssociatedChildMessage().GetMessage(), current.GetMessageContextInfo())
+			evt.IsAssociatedChild = true
+		case evt.Message.GetEphemeralMessage().GetMessage() != nil:
+			evt.Message = evt.Message.GetEphemeralMessage().GetMessage()
+			evt.IsEphemeral = true
+		case evt.Message.GetViewOnceMessage().GetMessage() != nil:
+			evt.Message = evt.Message.GetViewOnceMessage().GetMessage()
+			evt.IsViewOnce = true
+		case evt.Message.GetViewOnceMessageV2().GetMessage() != nil:
+			evt.Message = evt.Message.GetViewOnceMessageV2().GetMessage()
+			evt.IsViewOnce = true
+			evt.IsViewOnceV2 = true
+		case evt.Message.GetViewOnceMessageV2Extension().GetMessage() != nil:
+			evt.Message = evt.Message.GetViewOnceMessageV2Extension().GetMessage()
+			evt.IsViewOnce = true
+			evt.IsViewOnceV2 = true
+			evt.IsViewOnceV2Extension = true
+		case evt.Message.GetSpoilerMessage().GetMessage() != nil:
+			evt.Message = evt.Message.GetSpoilerMessage().GetMessage()
+			evt.IsSpoiler = true
+		case evt.Message.GetBotForwardedMessage().GetMessage() != nil:
+			evt.Message = evt.Message.GetBotForwardedMessage().GetMessage()
+			evt.IsBotForwarded = true
+		case evt.Message.GetGroupMentionedMessage().GetMessage() != nil:
+			evt.Message = evt.Message.GetGroupMentionedMessage().GetMessage()
+			evt.IsGroupMentioned = true
+		case evt.Message.GetAudioStickerMessage().GetMessage() != nil:
+			evt.Message = evt.Message.GetAudioStickerMessage().GetMessage()
+			evt.IsAudioSticker = true
+		case evt.Message.GetLottieStickerMessage().GetMessage() != nil:
+			evt.Message = evt.Message.GetLottieStickerMessage().GetMessage()
+			evt.IsLottieSticker = true
+		case evt.Message.GetDocumentWithCaptionMessage().GetMessage() != nil:
+			evt.Message = evt.Message.GetDocumentWithCaptionMessage().GetMessage()
+			evt.IsDocumentWithCaption = true
+		case evt.Message.GetEditedMessage().GetMessage() != nil:
+			evt.Message = evt.Message.GetEditedMessage().GetMessage()
+			evt.IsEdit = true
+		default:
+			return evt.Message
+		}
+		if evt.Message == current {
+			return evt.Message
+		}
+	}
+	return evt.Message
 }
 
 // Deprecated: use types.ReceiptType directly

@@ -464,10 +464,10 @@ func (cli *Client) decryptMessagesRemote(ctx context.Context, info *types.Messag
 			isUnavailable := encType == "skmsg" && !containsDirectMsg &&
 				isDecryptErr && decryptErr.Failure == RemoteDecryptNoSenderKey
 			if cli.SynchronousAck {
-				cli.sendRetryReceipt(ctx, node, info, isUnavailable)
+				cli.sendRetryReceipt(ctx, node, info, isUnavailable, RetryReasonUnknownError)
 				cli.sendAck(ctx, node, 0)
 			} else {
-				go cli.sendRetryReceipt(context.WithoutCancel(ctx), node, info, isUnavailable)
+				go cli.sendRetryReceipt(context.WithoutCancel(ctx), node, info, isUnavailable, RetryReasonUnknownError)
 				go cli.sendAck(ctx, node, 0)
 			}
 			cli.dispatchEvent(&events.UndecryptableMessage{

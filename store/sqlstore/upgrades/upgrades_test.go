@@ -186,7 +186,7 @@ func TestUpgradeFromPublishedSchemaAddsWASARootSecret(t *testing.T) {
 		t.Fatalf("schema version = %d/%d, want 22/8", state.version, state.compatVersion)
 	}
 	for _, query := range state.executed {
-		if strings.Contains(query, "ALTER TABLE whatsmeow_chat_settings ADD COLUMN wasa_root_secret_id TEXT NOT NULL DEFAULT '';") {
+		if strings.Contains(query, "ALTER TABLE whatsmeow_chat_settings ADD COLUMN IF NOT EXISTS wasa_root_secret_id TEXT NOT NULL DEFAULT ''") {
 			return
 		}
 	}

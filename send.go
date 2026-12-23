@@ -7,6 +7,7 @@
 package whatsmeow
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -34,6 +35,7 @@ import (
 	"github.com/polymorfa/hypermeow/proto/waAICommon"
 	"github.com/polymorfa/hypermeow/proto/waCommon"
 	"github.com/polymorfa/hypermeow/proto/waE2E"
+	waSocket "github.com/polymorfa/hypermeow/socket"
 	"github.com/polymorfa/hypermeow/store"
 	"github.com/polymorfa/hypermeow/types"
 	"github.com/polymorfa/hypermeow/types/events"
@@ -141,6 +143,72 @@ func setParticipantHashMismatch(resp *SendResponse, sent, acknowledged string) b
 	return resp.PHashMismatch
 }
 
+type sendMessagePhaseContextKey struct{}
+
+type sendMessagePhase struct {
+	messageTransmissionAttempted      bool
+	messageFrameWriteSucceeded        bool
+	messageRetryAfterUnconfirmedWrite bool
+}
+
+type sendMessageDeliveryStatus interface {
+	SendMessageDeliveryStatus() string
+}
+
+func markMessageTransmissionAttempted(ctx context.Context, nodeTag string) {
+	if nodeTag != "message" {
+		return
+	}
+	phase, ok := ctx.Value(sendMessagePhaseContextKey{}).(*sendMessagePhase)
+	if ok {
+		phase.messageTransmissionAttempted = true
+	}
+}
+
+func markMessageFrameWriteSucceeded(ctx context.Context, nodeTag string) {
+	if nodeTag != "message" {
+		return
+	}
+	phase, ok := ctx.Value(sendMessagePhaseContextKey{}).(*sendMessagePhase)
+	if ok {
+		phase.messageFrameWriteSucceeded = true
+	}
+}
+
+func markMessageRetryAfterUnconfirmedWrite(ctx context.Context) {
+	phase, ok := ctx.Value(sendMessagePhaseContextKey{}).(*sendMessagePhase)
+	if ok && phase.messageFrameWriteSucceeded {
+		phase.messageRetryAfterUnconfirmedWrite = true
+	}
+}
+
+func wrapMessageSendError(err error, phase *sendMessagePhase) error {
+	if err == nil || phase == nil {
+		return err
+	}
+	if phase.messageTransmissionAttempted {
+		var deliveryErr sendMessageDeliveryStatus
+		if errors.As(err, &deliveryErr) {
+			return err
+		}
+		if errors.Is(err, ErrServerReturnedError) {
+			if phase.messageRetryAfterUnconfirmedWrite {
+				return &MessageDeliveryUnknownError{cause: err}
+			}
+			return err
+		}
+		if !phase.messageFrameWriteSucceeded && (errors.Is(err, waSocket.ErrFrameTooLarge) || errors.Is(err, waSocket.ErrSocketClosed)) {
+			return &MessageNotSentError{cause: err}
+		}
+		return &MessageDeliveryUnknownError{cause: err}
+	}
+	var deliveryErr sendMessageDeliveryStatus
+	if errors.As(err, &deliveryErr) {
+		return err
+	}
+	return &MessageNotSentError{cause: err}
+}
+
 // SendRequestExtra contains the optional parameters for SendMessage.
 //
 // By default, optional parameters don't have to be provided at all, e.g.
@@ -202,6 +270,19 @@ type SendRequestExtra struct {
 // field in incoming message events to figure out what it contains is also a good way to learn how to
 // send the same kind of message.
 func (cli *Client) SendMessage(ctx context.Context, to types.JID, message *waE2E.Message, extra ...SendRequestExtra) (resp SendResponse, err error) {
+	return cli.sendMessage(ctx, to, message, false, extra...)
+}
+
+func (cli *Client) SendMessageWithDeliveryStatus(ctx context.Context, to types.JID, message *waE2E.Message, extra ...SendRequestExtra) (resp SendResponse, err error) {
+	return cli.sendMessage(ctx, to, message, true, extra...)
+}
+
+func (cli *Client) sendMessage(ctx context.Context, to types.JID, message *waE2E.Message, classifyDelivery bool, extra ...SendRequestExtra) (resp SendResponse, err error) {
+	var phase *sendMessagePhase
+	if classifyDelivery {
+		phase = &sendMessagePhase{}
+		defer func() { err = wrapMessageSendError(err, phase) }()
+	}
 	if cli == nil {
 		err = ErrClientIsNil
 		return
@@ -211,6 +292,9 @@ func (cli *Client) SendMessage(ctx context.Context, to types.JID, message *waE2E
 		// client only transmits them.
 		err = fmt.Errorf("SendMessage: %w; use SendPrebuiltStanza", ErrRemoteSignalUnsupported)
 		return
+	}
+	if phase != nil {
+		ctx = context.WithValue(ctx, sendMessagePhaseContextKey{}, phase)
 	}
 	var req SendRequestExtra
 	if len(extra) > 1 {
@@ -416,16 +500,17 @@ func (cli *Client) SendMessage(ctx context.Context, to types.JID, message *waE2E
 
 	start := time.Now()
 	// Sending multiple messages at a time can cause weird issues and makes it harder to retry safely
-	// This is also required for the session prefetching that makes group sends faster
-	// (everything will explode if you send a message to the same user twice in parallel)
 	cli.messageSendLock.Lock()
 	resp.DebugTimings.Queue = time.Since(start)
 	defer cli.messageSendLock.Unlock()
 
 	// Peer message retries aren't implemented yet. Guarded sends are never cached for retry.
 	if !req.Peer && req.GuardedSend == nil {
-		err = cli.addRecentMessage(ctx, to, req.ID, message, nil)
+		err = cli.addRecentMessageWithBiz(ctx, to, req.ID, message, nil, callerBizNodes(req.AdditionalNodes))
 		if err != nil {
+			if classifyDelivery {
+				err = &MessageStoreError{cause: err}
+			}
 			return
 		}
 	}
@@ -502,6 +587,7 @@ func (cli *Client) SendMessage(ctx context.Context, to types.JID, message *waE2E
 		return
 	}
 	if isDisconnectNode(respNode) {
+		markMessageRetryAfterUnconfirmedWrite(ctx)
 		start = time.Now()
 		respNode, err = cli.retryFrame(ctx, "message send", req.ID, data, respNode, 0)
 		resp.DebugTimings.Retry = time.Since(start)
@@ -715,19 +801,7 @@ func (cli *Client) SetDisappearingTimer(ctx context.Context, chat types.JID, tim
 			},
 		})
 	case types.GroupServer:
-		if timer == 0 {
-			_, err = cli.sendGroupIQ(ctx, iqSet, chat, waBinary.Node{Tag: "not_ephemeral"})
-		} else {
-			_, err = cli.sendGroupIQ(ctx, iqSet, chat, waBinary.Node{
-				Tag: "ephemeral",
-				Attrs: waBinary.Attrs{
-					"expiration": strconv.Itoa(int(timer.Seconds())),
-				},
-			})
-			if errors.Is(err, ErrIQBadRequest) {
-				err = wrapIQError(ErrInvalidDisappearingTimer, err)
-			}
-		}
+		err = setGroupDisappearingTimer(ctx, cli, chat, timer)
 	default:
 		err = fmt.Errorf("can't set disappearing time in a %s chat", chat.Server)
 	}
@@ -753,6 +827,24 @@ func (cli *Client) sendNewsletter(
 	mediaID string,
 	timings *MessageDebugTimings,
 ) ([]byte, error) {
+	start := time.Now()
+	node, err := buildNewsletterMessageNode(to, id, message, mediaID)
+	timings.Marshal = time.Since(start)
+	if err != nil {
+		return nil, err
+	}
+	start = time.Now()
+	data, err := cli.sendNodeAndGetData(ctx, node)
+	timings.Send = time.Since(start)
+	if err != nil {
+		return nil, fmt.Errorf("failed to send message node: %w", err)
+	}
+	return data, nil
+}
+
+// buildNewsletterMessageNode builds the <message> node that posts, edits or
+// revokes a channel message.
+func buildNewsletterMessageNode(to types.JID, id types.MessageID, message *waE2E.Message, mediaID string) (waBinary.Node, error) {
 	attrs := waBinary.Attrs{
 		"to":   to,
 		"id":   id,
@@ -761,18 +853,19 @@ func (cli *Client) sendNewsletter(
 	if mediaID != "" {
 		attrs["media_id"] = mediaID
 	}
+	isEdit := false
 	if message.EditedMessage != nil {
 		attrs["edit"] = string(types.EditAttributeAdminEdit)
 		message = message.GetEditedMessage().GetMessage().GetProtocolMessage().GetEditedMessage()
+		isEdit = true
 	} else if message.ProtocolMessage != nil && message.ProtocolMessage.GetType() == waE2E.ProtocolMessage_REVOKE {
 		attrs["edit"] = string(types.EditAttributeAdminRevoke)
 		message = nil
+		isEdit = true
 	}
-	start := time.Now()
 	plaintext, _, err := marshalMessage(to, message)
-	timings.Marshal = time.Since(start)
 	if err != nil {
-		return nil, err
+		return waBinary.Node{}, err
 	}
 	plaintextNode := waBinary.Node{
 		Tag:     "plaintext",
@@ -784,18 +877,18 @@ func (cli *Client) sendNewsletter(
 			plaintextNode.Attrs["mediatype"] = mediaType
 		}
 	}
-	node := waBinary.Node{
+	content := []waBinary.Node{plaintextNode}
+	if !isEdit && message != nil {
+		if msgType, metaNode := newsletterPostMeta(message); metaNode != nil {
+			attrs["type"] = msgType
+			content = append(content, *metaNode)
+		}
+	}
+	return waBinary.Node{
 		Tag:     "message",
 		Attrs:   attrs,
-		Content: []waBinary.Node{plaintextNode},
-	}
-	start = time.Now()
-	data, err := cli.sendNodeAndGetData(ctx, node)
-	timings.Send = time.Since(start)
-	if err != nil {
-		return nil, fmt.Errorf("failed to send message node: %w", err)
-	}
-	return data, nil
+		Content: content,
+	}, nil
 }
 
 type nodeExtraParams struct {
@@ -973,7 +1066,12 @@ func (cli *Client) sendDM(
 }
 
 func getTypeFromMessage(msg *waE2E.Message) string {
+	msg = events.UnwrapMessage(msg)
 	switch {
+	case msg.GetGroupStatusMessageV2().GetMessage() != nil:
+		return getTypeFromMessage(msg.GroupStatusMessageV2.Message)
+	case msg.GetGroupStatusMessage().GetMessage() != nil:
+		return getTypeFromMessage(msg.GroupStatusMessage.Message)
 	case msg.ViewOnceMessage != nil:
 		return getTypeFromMessage(msg.ViewOnceMessage.Message)
 	case msg.ViewOnceMessageV2 != nil:
@@ -993,6 +1091,8 @@ func getTypeFromMessage(msg *waE2E.Message) string {
 		return getTypeFromMessage(msg.AssociatedChildMessage.Message)
 	case msg.ReactionMessage != nil, msg.EncReactionMessage != nil:
 		return "reaction"
+	case msg.EventMessage != nil, msg.GetSecretEncryptedMessage().GetSecretEncType() == waE2E.SecretEncryptedMessage_EVENT_EDIT:
+		return "event"
 	case msg.PollCreationMessage != nil, msg.PollUpdateMessage != nil:
 		return "poll"
 	case getMediaTypeFromMessage(msg) != "":
@@ -1005,7 +1105,12 @@ func getTypeFromMessage(msg *waE2E.Message) string {
 }
 
 func getMediaTypeFromMessage(msg *waE2E.Message) string {
+	msg = events.UnwrapMessage(msg)
 	switch {
+	case msg.GetGroupStatusMessageV2().GetMessage() != nil:
+		return getMediaTypeFromMessage(msg.GroupStatusMessageV2.Message)
+	case msg.GetGroupStatusMessage().GetMessage() != nil:
+		return getMediaTypeFromMessage(msg.GroupStatusMessage.Message)
 	case msg.ViewOnceMessage != nil:
 		return getMediaTypeFromMessage(msg.ViewOnceMessage.Message)
 	case msg.ViewOnceMessageV2 != nil:
@@ -1068,15 +1173,8 @@ func getMediaTypeFromMessage(msg *waE2E.Message) string {
 // getButtonTypeFromMessage selects relay business metadata after following
 // ephemeral/view-once wrappers, or returns an empty string for other message forms.
 func getButtonTypeFromMessage(msg *waE2E.Message) string {
+	msg = events.UnwrapMessage(msg)
 	switch {
-	case msg.ViewOnceMessage != nil:
-		return getButtonTypeFromMessage(msg.ViewOnceMessage.Message)
-	case msg.ViewOnceMessageV2 != nil:
-		return getButtonTypeFromMessage(msg.ViewOnceMessageV2.Message)
-	case msg.ViewOnceMessageV2Extension != nil:
-		return getButtonTypeFromMessage(msg.ViewOnceMessageV2Extension.Message)
-	case msg.EphemeralMessage != nil:
-		return getButtonTypeFromMessage(msg.EphemeralMessage.Message)
 	case msg.TemplateMessage != nil && msg.TemplateMessage.GetHydratedTemplate() != nil:
 		return "template"
 	case msg.ButtonsMessage != nil:
@@ -1133,15 +1231,8 @@ func buildNativeFlowBizNode(nowUnix int64) waBinary.Node {
 }
 
 func getButtonAttributes(msg *waE2E.Message) waBinary.Attrs {
+	msg = events.UnwrapMessage(msg)
 	switch {
-	case msg.ViewOnceMessage != nil:
-		return getButtonAttributes(msg.ViewOnceMessage.Message)
-	case msg.ViewOnceMessageV2 != nil:
-		return getButtonAttributes(msg.ViewOnceMessageV2.Message)
-	case msg.ViewOnceMessageV2Extension != nil:
-		return getButtonAttributes(msg.ViewOnceMessageV2Extension.Message)
-	case msg.EphemeralMessage != nil:
-		return getButtonAttributes(msg.EphemeralMessage.Message)
 	case msg.TemplateMessage != nil:
 		return waBinary.Attrs{}
 	case msg.ListMessage != nil:
@@ -1157,7 +1248,14 @@ func getButtonAttributes(msg *waE2E.Message) waBinary.Attrs {
 const RemoveReactionText = ""
 
 func getEditAttribute(msg *waE2E.Message) types.EditAttribute {
+	if events.UnwrapMessage(msg).GetSecretEncryptedMessage().GetSecretEncType() == waE2E.SecretEncryptedMessage_EVENT_EDIT {
+		return types.EditAttributeMessageEdit
+	}
 	switch {
+	case msg.GetGroupStatusMessageV2().GetMessage() != nil:
+		return getEditAttribute(msg.GroupStatusMessageV2.Message)
+	case msg.GetGroupStatusMessage().GetMessage() != nil:
+		return getEditAttribute(msg.GroupStatusMessage.Message)
 	case msg.EditedMessage != nil && msg.EditedMessage.Message != nil:
 		return getEditAttribute(msg.EditedMessage.Message)
 	case msg.ProtocolMessage != nil && msg.ProtocolMessage.GetKey() != nil:
@@ -1179,6 +1277,8 @@ func getEditAttribute(msg *waE2E.Message) types.EditAttribute {
 		return types.EditAttributeSenderRevoke
 	case msg.PinInChatMessage != nil:
 		return types.EditAttributePinInChat
+	case msg.GetSecretEncryptedMessage().GetSecretEncType() == waE2E.SecretEncryptedMessage_EVENT_EDIT:
+		return types.EditAttributeMessageEdit
 	}
 	return types.EditAttributeEmpty
 }
@@ -1238,8 +1338,64 @@ func (cli *Client) preparePeerMessageNode(
 	}, nil
 }
 
-// getMessageContent retains the supplied encrypted node and appends optional
-// device, poll, caller-supplied and business-format metadata for the relay.
+func hasBizNode(nodes []waBinary.Node) bool {
+	for _, node := range nodes {
+		if node.Tag == "biz" {
+			return true
+		}
+	}
+	return false
+}
+
+// callerBizNodes returns a deep copy of the biz nodes in the caller's additional
+// nodes, so retries can send the same biz metadata as the original message even
+// if the caller reuses and changes its nodes after sending.
+func callerBizNodes(additional *[]waBinary.Node) []waBinary.Node {
+	if additional == nil {
+		return nil
+	}
+	var biz []waBinary.Node
+	for _, node := range *additional {
+		if node.Tag == "biz" {
+			biz = append(biz, cloneNode(node))
+		}
+	}
+	return biz
+}
+
+func cloneNodes(nodes []waBinary.Node) []waBinary.Node {
+	if nodes == nil {
+		return nil
+	}
+	cloned := make([]waBinary.Node, len(nodes))
+	for i, node := range nodes {
+		cloned[i] = cloneNode(node)
+	}
+	return cloned
+}
+
+// cloneNode copies a node with its attributes, children and byte content, so the
+// copy shares no mutable state with the original.
+func cloneNode(node waBinary.Node) waBinary.Node {
+	if node.Attrs != nil {
+		attrs := make(waBinary.Attrs, len(node.Attrs))
+		for key, value := range node.Attrs {
+			if b, ok := value.([]byte); ok {
+				value = bytes.Clone(b)
+			}
+			attrs[key] = value
+		}
+		node.Attrs = attrs
+	}
+	switch content := node.Content.(type) {
+	case []waBinary.Node:
+		node.Content = cloneNodes(content)
+	case []byte:
+		node.Content = bytes.Clone(content)
+	}
+	return node
+}
+
 func (cli *Client) getMessageContent(
 	baseNode waBinary.Node,
 	message *waE2E.Message,
@@ -1251,15 +1407,28 @@ func (cli *Client) getMessageContent(
 	if includeIdentity {
 		content = append(content, cli.makeDeviceIdentityNode())
 	}
-	if msgAttrs["type"] == "poll" {
+	switch msgAttrs["type"] {
+	case "poll":
 		pollType := "creation"
-		if message.PollUpdateMessage != nil {
+		if events.UnwrapMessage(message).GetPollUpdateMessage() != nil {
 			pollType = "vote"
 		}
 		content = append(content, waBinary.Node{
 			Tag: "meta",
 			Attrs: waBinary.Attrs{
 				"polltype": pollType,
+			},
+		})
+	case "event":
+		effectiveMessage := events.UnwrapMessage(message)
+		eventType := "creation"
+		if effectiveMessage.GetSecretEncryptedMessage().GetSecretEncType() == waE2E.SecretEncryptedMessage_EVENT_EDIT {
+			eventType = "edit"
+		}
+		content = append(content, waBinary.Node{
+			Tag: "meta",
+			Attrs: waBinary.Attrs{
+				"event_type": eventType,
 			},
 		})
 	}
@@ -1273,8 +1442,13 @@ func (cli *Client) getMessageContent(
 	if extraParams.additionalNodes != nil {
 		content = append(content, *extraParams.additionalNodes...)
 	}
+	if isGroupStatusMessage(message) {
+		// Done here rather than by the caller so that retries, which rebuild the
+		// node from the stored message, keep the group status markers too.
+		content = withGroupStatusMeta(content)
+	}
 
-	if buttonType := getButtonTypeFromMessage(message); buttonType != "" {
+	if buttonType := getButtonTypeFromMessage(message); buttonType != "" && !hasBizNode(content) {
 		if buttonType == "template" {
 			// Format envelope only: no category, template ID, verified name or bot identity.
 			// Never add an hsm node: it belongs to the business template publish schema,
@@ -1407,6 +1581,48 @@ func (cli *Client) makeDeviceIdentityNode() waBinary.Node {
 	}
 }
 
+// fillMissingDeviceLIDs resolves unknown phone-number identities before session
+// lookup so the batched store reads use the same address as the send itself.
+func (cli *Client) fillMissingDeviceLIDs(ctx context.Context, devices []types.JID, mappings map[types.JID]types.JID) (map[types.JID]types.JID, error) {
+	var missing []types.JID
+	seen := make(map[types.JID]struct{})
+	for _, device := range devices {
+		if !mappings[device].IsEmpty() {
+			continue
+		}
+		phone := device.ToNonAD()
+		if _, ok := seen[phone]; !ok {
+			missing = append(missing, phone)
+			seen[phone] = struct{}{}
+		}
+	}
+	if len(missing) == 0 {
+		return mappings, nil
+	}
+	users, err := cli.GetUserInfo(ctx, missing)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		cli.Log.Warnf("Failed to resolve missing device LIDs: %v", err)
+		return mappings, nil
+	}
+	if mappings == nil {
+		mappings = make(map[types.JID]types.JID, len(devices))
+	}
+	for _, device := range devices {
+		if !mappings[device].IsEmpty() {
+			continue
+		}
+		lid := users[device.ToNonAD()].LID.ToNonAD()
+		if !lid.IsEmpty() && lid.Server == types.HiddenUserServer {
+			lid.Device = device.Device
+			mappings[device] = lid
+		}
+	}
+	return mappings, nil
+}
+
 func (cli *Client) encryptMessageForDevices(
 	ctx context.Context,
 	allDevices []types.JID,
@@ -1430,6 +1646,11 @@ func (cli *Client) encryptMessageForDevices(
 		return nil, false, fmt.Errorf("failed to fetch LID mappings: %w", err)
 	}
 
+	lidMappings, err = cli.fillMissingDeviceLIDs(ctx, pnDevices, lidMappings)
+	if err != nil {
+		return nil, false, err
+	}
+
 	encryptionIdentities := make(map[types.JID]types.JID, len(allDevices))
 	sessionAddressToJID := make(map[string]types.JID, len(allDevices))
 	sessionAddresses := make([]string, 0, len(allDevices))
@@ -1443,7 +1664,6 @@ func (cli *Client) encryptMessageForDevices(
 		if isHostedJID(jid) {
 			encryptionIdentity = cli.hostedSignalJID(ctx, jid)
 		} else if jid.Server == types.DefaultUserServer {
-			// TODO query LID from server for missing entries
 			if lidForPN, ok := lidMappings[jid]; ok && !lidForPN.IsEmpty() {
 				cli.migrateSessionStore(ctx, jid, lidForPN)
 				encryptionIdentity = lidForPN

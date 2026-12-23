@@ -938,7 +938,7 @@ func TestRetryReceiptCarriesPQLastResortKey(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			cli.sendRetryReceipt(ctx, node, info, false)
+			cli.sendRetryReceipt(ctx, node, info, false, RetryReasonUnknownError)
 			if got := retryReceiptKeys(t, sent); !slices.Equal(got, tc.want) {
 				t.Fatalf("keys children = %v, want %v", got, tc.want)
 			}

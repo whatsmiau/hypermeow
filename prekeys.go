@@ -23,8 +23,9 @@ import (
 )
 
 const (
-	// WantedPreKeyCount is the number of prekeys that the client should upload to the WhatsApp servers in a single batch.
-	WantedPreKeyCount = 50
+	// WantedPreKeyCount is the size of a regular upload batch for remote Signal stores.
+	WantedPreKeyCount      = 50
+	wantedLocalPreKeyCount = 812
 	// MinPreKeyCount is the number of prekeys when the client will upload a new batch of prekeys to the WhatsApp servers.
 	MinPreKeyCount = 5
 )
@@ -73,19 +74,19 @@ func (cli *Client) uploadPreKeysWith(ctx context.Context, opts preKeyUploadOptio
 	}
 	cli.uploadPreKeysLock.Lock()
 	defer cli.uploadPreKeysLock.Unlock()
+	wantedCount := wantedLocalPreKeyCount
+	if cli.isRemoteSignal() && !initialUpload {
+		wantedCount = WantedPreKeyCount
+	}
 	if !opts.repair && cli.lastPreKeyUpload.Add(10*time.Minute).After(time.Now()) {
 		sc, _ := cli.getServerPreKeyCount(ctx)
-		if sc >= WantedPreKeyCount {
+		if sc >= wantedCount {
 			cli.Log.Debugf("Canceling prekey upload request due to likely race condition")
 			return
 		}
 	}
 	var registrationIDBytes [4]byte
 	binary.BigEndian.PutUint32(registrationIDBytes[:], cli.Store.RegistrationID)
-	wantedCount := WantedPreKeyCount
-	if initialUpload {
-		wantedCount = 812
-	}
 	preKeys, err := cli.Store.PreKeys.GetOrGenPreKeys(ctx, uint32(wantedCount))
 	if err != nil {
 		cli.Log.Errorf("Failed to get prekeys to upload: %v", err)
