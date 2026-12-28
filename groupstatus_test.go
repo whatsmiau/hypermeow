@@ -618,6 +618,23 @@ func TestMessageContentMergesGroupStatusIntoExistingMeta(t *testing.T) {
 	if count, _ = countMetaNodes(content); count != 1 {
 		t.Fatalf("got %d <meta> nodes with additional nodes, want 1: %v", count, content)
 	}
+
+	// Meta and AdditionalNodes together still make a single <meta>.
+	additional = []waBinary.Node{
+		{Tag: "meta", Attrs: waBinary.Attrs{"custom": "1", groupStatusMetaOrigin: "caller"}},
+		{Tag: "bot"},
+	}
+	content = cli.getMessageContent(waBinary.Node{Tag: "participants"}, msg, waBinary.Attrs{}, false, nodeExtraParams{metaNode: threadMeta, additionalNodes: &additional})
+	count, attrs = countMetaNodes(content)
+	if count != 1 || len(content) != 3 || content[2].Tag != "bot" {
+		t.Fatalf("got %v, want participants, one <meta> and bot", content)
+	}
+	if len(attrs) != 4 || attrs["thread_msg_id"] != "ABC" || attrs["custom"] != "1" || attrs[groupStatusMetaFlag] != "true" || attrs[groupStatusMetaOrigin] != groupStatusOrigin {
+		t.Fatalf("merged meta attrs = %v", attrs)
+	}
+	if len(threadMeta.Attrs) != 1 || len(additional[0].Attrs) != 2 || additional[0].Attrs[groupStatusMetaOrigin] != "caller" {
+		t.Fatal("the caller's meta nodes were modified")
+	}
 }
 
 func TestMessageContentLeavesRegularMessagesAlone(t *testing.T) {

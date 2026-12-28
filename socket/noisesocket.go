@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 
 	"github.com/coder/websocket"
+
+	"github.com/polymorfa/hypermeow/internal/ctxlock"
 )
 
 type NoiseSocket struct {
@@ -97,7 +99,9 @@ func (ns *NoiseSocket) SendFrame(ctx context.Context, plaintext []byte) error {
 }
 
 func (ns *NoiseSocket) SendFrameWithWriteStatus(ctx context.Context, plaintext []byte) (bool, error) {
-	ns.writeLock.Lock()
+	if err := ctxlock.Acquire(ctx, ns.writeLock.TryLock, ns.writeLock.Lock, ns.writeLock.Unlock); err != nil {
+		return false, err
+	}
 	defer ns.writeLock.Unlock()
 	if err := ctx.Err(); err != nil {
 		return false, err

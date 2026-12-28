@@ -61,7 +61,7 @@ type groupDescriptionClient interface {
 }
 
 func resolveGroupDescriptionTarget(ctx context.Context, cli groupDescriptionClient, requestedJID types.JID) (types.JID, *types.GroupInfo, error) {
-	requestedInfo, err := cli.getGroupInfo(ctx, requestedJID, false)
+	requestedInfo, err := cli.getGroupInfo(ctx, requestedJID, true)
 	if err != nil {
 		return types.EmptyJID, nil, fmt.Errorf("failed to get group info for description target %s: %w", requestedJID, err)
 	}
@@ -73,7 +73,7 @@ func resolveGroupDescriptionTarget(ctx context.Context, cli groupDescriptionClie
 	}
 
 	parentJID := requestedInfo.LinkedParentJID
-	parentInfo, err := cli.getGroupInfo(ctx, parentJID, false)
+	parentInfo, err := cli.getGroupInfo(ctx, parentJID, true)
 	if err != nil {
 		return types.EmptyJID, nil, fmt.Errorf("failed to get parent community info %s for announcement group %s: %w", parentJID, requestedJID, err)
 	}
@@ -117,7 +117,7 @@ func setGroupDescription(ctx context.Context, cli groupDescriptionClient, reques
 		return fmt.Errorf("failed to update description for %s: %w", targetJID, err)
 	}
 
-	refreshedInfo, refreshErr := cli.getGroupInfo(ctx, targetJID, false)
+	refreshedInfo, refreshErr := cli.getGroupInfo(ctx, targetJID, true)
 	if refreshErr != nil {
 		return fmt.Errorf("failed to refresh group info for %s after description conflict (%v): %w", targetJID, err, refreshErr)
 	}

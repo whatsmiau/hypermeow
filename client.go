@@ -31,6 +31,7 @@ import (
 
 	"github.com/polymorfa/hypermeow/appstate"
 	waBinary "github.com/polymorfa/hypermeow/binary"
+	"github.com/polymorfa/hypermeow/internal/ctxlock"
 	"github.com/polymorfa/hypermeow/proto/waE2E"
 	"github.com/polymorfa/hypermeow/proto/waWa6"
 	"github.com/polymorfa/hypermeow/proto/waWeb"
@@ -711,11 +712,18 @@ func (cli *Client) WaitForConnection(timeout time.Duration) bool {
 	return cli.waitForConnection(ctx)
 }
 
+// rLockSocket read-locks socketLock, which connect holds while dialing.
+func (cli *Client) rLockSocket(ctx context.Context) error {
+	return ctxlock.Acquire(ctx, cli.socketLock.TryRLock, cli.socketLock.RLock, cli.socketLock.RUnlock)
+}
+
 func (cli *Client) waitForConnection(ctx context.Context) bool {
 	if cli == nil {
 		return false
 	}
-	cli.socketLock.RLock()
+	if cli.rLockSocket(ctx) != nil {
+		return false
+	}
 	for cli.socket == nil || !cli.socket.IsConnected() || !cli.IsLoggedIn() {
 		ch := cli.socketWait
 		cli.socketLock.RUnlock()
@@ -726,7 +734,9 @@ func (cli *Client) waitForConnection(ctx context.Context) bool {
 		case <-cli.expectedDisconnect.GetChan():
 			return false
 		}
-		cli.socketLock.RLock()
+		if cli.rLockSocket(ctx) != nil {
+			return false
+		}
 	}
 	cli.socketLock.RUnlock()
 	return true
@@ -1359,7 +1369,18 @@ func (cli *Client) sendNodeAndGetData(ctx context.Context, node waBinary.Node) (
 				return nil, fmt.Errorf("failed to marshal node: %w", err)
 			}
 			cli.sendLog.Debugf("%s", &node)
-			return payload, cli.shadowRelay.SendNode(ctx, payload)
+			if node.Tag == "message" {
+				if err := ctx.Err(); err != nil {
+					return payload, err
+				}
+			}
+			// The relay doesn't report whether a failed call reached the
+			// transport, so any call counts as an attempt.
+			markMessageTransmissionAttempted(ctx, node.Tag)
+			if err = cli.shadowRelay.SendNode(ctx, payload); err == nil {
+				markMessageFrameWriteSucceeded(ctx, node.Tag)
+			}
+			return payload, err
 		}
 		if cli.testSendHook != nil {
 			payload, err := waBinary.Marshal(node)

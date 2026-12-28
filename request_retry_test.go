@@ -87,3 +87,23 @@ func TestMessageRetryStopsOnAuthDisconnect(t *testing.T) {
 		t.Fatalf("auth failure should be returned before a retry: %v", err)
 	}
 }
+
+func TestMessageRetryDeadlineWhileConnecting(t *testing.T) {
+	client := NewClient(&store.Device{}, nil)
+	client.MessageRetryTimeout = 5 * time.Millisecond
+	client.socketLock.Lock()
+	result := make(chan error, 1)
+	go func() {
+		_, err := client.retryFrame(context.Background(), "message send", "stable", nil, xmlStreamEndNode, 0)
+		result <- err
+	}()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("got %v, want deadline exceeded", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("retry waited for the connection lock past its deadline")
+	}
+	client.socketLock.Unlock()
+}

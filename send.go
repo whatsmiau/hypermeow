@@ -320,7 +320,7 @@ func (cli *Client) sendMessage(ctx context.Context, to types.JID, message *waE2E
 		err = ErrRecipientADJID
 		return
 	}
-	if unwrapBusinessMessage(message).GetButtonsMessage() != nil {
+	if isUnsupportedButtonsMessage(message, req.AdditionalNodes) {
 		err = ErrButtonsMessageUnsupported
 		return
 	}
@@ -1068,27 +1068,8 @@ func (cli *Client) sendDM(
 func getTypeFromMessage(msg *waE2E.Message) string {
 	msg = events.UnwrapMessage(msg)
 	switch {
-	case msg.GetGroupStatusMessageV2().GetMessage() != nil:
-		return getTypeFromMessage(msg.GroupStatusMessageV2.Message)
 	case msg.GetGroupStatusMessage().GetMessage() != nil:
 		return getTypeFromMessage(msg.GroupStatusMessage.Message)
-	case msg.ViewOnceMessage != nil:
-		return getTypeFromMessage(msg.ViewOnceMessage.Message)
-	case msg.ViewOnceMessageV2 != nil:
-		return getTypeFromMessage(msg.ViewOnceMessageV2.Message)
-	case msg.ViewOnceMessageV2Extension != nil:
-		return getTypeFromMessage(msg.ViewOnceMessageV2Extension.Message)
-	case msg.LottieStickerMessage != nil:
-		return getTypeFromMessage(msg.LottieStickerMessage.Message)
-	case msg.EphemeralMessage != nil:
-		return getTypeFromMessage(msg.EphemeralMessage.Message)
-	case msg.DocumentWithCaptionMessage != nil:
-		return getTypeFromMessage(msg.DocumentWithCaptionMessage.Message)
-	case msg.GetAssociatedChildMessage().GetMessage() != nil:
-		// WhatsApp Web derives the stanza type from the unwrapped child
-		// (WAWebE2EProtoUtils typeAttributeFromProtobuf), so an HD dual-upload
-		// image child is sent as media rather than text.
-		return getTypeFromMessage(msg.AssociatedChildMessage.Message)
 	case msg.ReactionMessage != nil, msg.EncReactionMessage != nil:
 		return "reaction"
 	case msg.EventMessage != nil, msg.GetSecretEncryptedMessage().GetSecretEncType() == waE2E.SecretEncryptedMessage_EVENT_EDIT:
@@ -1107,26 +1088,8 @@ func getTypeFromMessage(msg *waE2E.Message) string {
 func getMediaTypeFromMessage(msg *waE2E.Message) string {
 	msg = events.UnwrapMessage(msg)
 	switch {
-	case msg.GetGroupStatusMessageV2().GetMessage() != nil:
-		return getMediaTypeFromMessage(msg.GroupStatusMessageV2.Message)
 	case msg.GetGroupStatusMessage().GetMessage() != nil:
 		return getMediaTypeFromMessage(msg.GroupStatusMessage.Message)
-	case msg.ViewOnceMessage != nil:
-		return getMediaTypeFromMessage(msg.ViewOnceMessage.Message)
-	case msg.ViewOnceMessageV2 != nil:
-		return getMediaTypeFromMessage(msg.ViewOnceMessageV2.Message)
-	case msg.ViewOnceMessageV2Extension != nil:
-		return getMediaTypeFromMessage(msg.ViewOnceMessageV2Extension.Message)
-	case msg.LottieStickerMessage != nil:
-		return getMediaTypeFromMessage(msg.LottieStickerMessage.Message)
-	case msg.EphemeralMessage != nil:
-		return getMediaTypeFromMessage(msg.EphemeralMessage.Message)
-	case msg.DocumentWithCaptionMessage != nil:
-		return getMediaTypeFromMessage(msg.DocumentWithCaptionMessage.Message)
-	case msg.GetAssociatedChildMessage().GetMessage() != nil:
-		// WAWebBackendJobsCommon recurses into associatedChildMessage when
-		// deriving the enc mediatype.
-		return getMediaTypeFromMessage(msg.AssociatedChildMessage.Message)
 	case msg.ExtendedTextMessage != nil && msg.ExtendedTextMessage.Title != nil:
 		return "url"
 	case msg.ImageMessage != nil:
@@ -1173,13 +1136,21 @@ func getMediaTypeFromMessage(msg *waE2E.Message) string {
 // getButtonTypeFromMessage selects relay business metadata after following
 // ephemeral/view-once wrappers, or returns an empty string for other message forms.
 func getButtonTypeFromMessage(msg *waE2E.Message) string {
+	original := msg
 	msg = events.UnwrapMessage(msg)
 	switch {
 	case msg.TemplateMessage != nil && msg.TemplateMessage.GetHydratedTemplate() != nil:
 		return "template"
 	case msg.ButtonsMessage != nil:
 		// SendMessage refuses a new buttonsMessage. This only serves retry
-		// receipts for one sent before that.
+		// receipts for one sent before that. Other wrappers are only sent
+		// with the caller's own biz node.
+		if sent := original.GetDeviceSentMessage().GetMessage(); sent != nil {
+			original = sent
+		}
+		if unwrapBusinessMessage(original).GetButtonsMessage() == nil {
+			return ""
+		}
 		return "buttons"
 	case msg.ListMessage != nil:
 		return "list"
@@ -1192,8 +1163,18 @@ func getButtonTypeFromMessage(msg *waE2E.Message) string {
 	}
 }
 
-// unwrapBusinessMessage follows the view-once and ephemeral wrappers that
-// getButtonTypeFromMessage also follows.
+// isUnsupportedButtonsMessage reports whether SendMessage must refuse a message. A buttonsMessage
+// is always refused plain or in a view-once or ephemeral wrapper. In any other wrapper, such as
+// documentWithCaptionMessage, it is refused unless the caller adds its own <biz> node.
+func isUnsupportedButtonsMessage(msg *waE2E.Message, additionalNodes *[]waBinary.Node) bool {
+	if unwrapBusinessMessage(msg).GetButtonsMessage() != nil {
+		return true
+	}
+	return events.UnwrapMessage(msg).GetButtonsMessage() != nil &&
+		(additionalNodes == nil || !hasBizNode(*additionalNodes))
+}
+
+// unwrapBusinessMessage follows only the view-once and ephemeral wrappers.
 func unwrapBusinessMessage(msg *waE2E.Message) *waE2E.Message {
 	for {
 		switch {
@@ -1277,8 +1258,6 @@ func getEditAttribute(msg *waE2E.Message) types.EditAttribute {
 		return types.EditAttributeSenderRevoke
 	case msg.PinInChatMessage != nil:
 		return types.EditAttributePinInChat
-	case msg.GetSecretEncryptedMessage().GetSecretEncType() == waE2E.SecretEncryptedMessage_EVENT_EDIT:
-		return types.EditAttributeMessageEdit
 	}
 	return types.EditAttributeEmpty
 }

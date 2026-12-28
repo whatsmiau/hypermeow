@@ -296,27 +296,33 @@ func isGroupStatusMessage(msg *waE2E.Message) bool {
 	return msg.GetGroupStatusMessageV2().GetMessage() != nil || msg.GetGroupStatusMessage().GetMessage() != nil
 }
 
-// withGroupStatusMeta marks the children of a message stanza as a group status update. The flags
-// are merged into the existing <meta> child when there is one, because a stanza carries a single
-// <meta>; its attribute map is copied, so nodes passed in by the caller are left untouched.
+// withGroupStatusMeta marks the children of a message stanza as a group status update. A stanza
+// carries a single <meta>, so all existing ones are merged into the first: later nodes win over
+// earlier ones, and the group status flags win over all. Nodes passed in by the caller are left
+// untouched.
 func withGroupStatusMeta(content []waBinary.Node) []waBinary.Node {
-	for i, node := range content {
+	merged := waBinary.Node{Tag: "meta", Attrs: make(waBinary.Attrs)}
+	result := make([]waBinary.Node, 0, len(content)+1)
+	index := -1
+	for _, node := range content {
 		if node.Tag != "meta" {
+			result = append(result, node)
 			continue
 		}
-		attrs := make(waBinary.Attrs, len(node.Attrs)+2)
-		maps.Copy(attrs, node.Attrs)
-		attrs[groupStatusMetaFlag] = "true"
-		attrs[groupStatusMetaOrigin] = groupStatusOrigin
-		node.Attrs = attrs
-		content[i] = node
-		return content
+		if index < 0 {
+			index = len(result)
+			result = append(result, merged)
+		}
+		maps.Copy(merged.Attrs, node.Attrs)
+		if node.Content != nil {
+			merged.Content = node.Content
+		}
 	}
-	return append(content, waBinary.Node{
-		Tag: "meta",
-		Attrs: waBinary.Attrs{
-			groupStatusMetaFlag:   "true",
-			groupStatusMetaOrigin: groupStatusOrigin,
-		},
-	})
+	merged.Attrs[groupStatusMetaFlag] = "true"
+	merged.Attrs[groupStatusMetaOrigin] = groupStatusOrigin
+	if index < 0 {
+		return append(result, merged)
+	}
+	result[index] = merged
+	return result
 }

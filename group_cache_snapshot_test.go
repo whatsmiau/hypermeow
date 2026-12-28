@@ -6,7 +6,9 @@ import (
 	"sync"
 	"testing"
 
+	waBinary "github.com/polymorfa/hypermeow/binary"
 	"github.com/polymorfa/hypermeow/proto/waE2E"
+	"github.com/polymorfa/hypermeow/store"
 	"github.com/polymorfa/hypermeow/types"
 	"github.com/polymorfa/hypermeow/types/events"
 )
@@ -82,4 +84,31 @@ func TestCachedGroupPermissionsConcurrentNotifications(t *testing.T) {
 	}
 	updates.Wait()
 	t.Logf("checked 1000 independent permission snapshots, %d allowed", allowed)
+}
+
+func TestSetGroupDescriptionConcurrentNotifications(t *testing.T) {
+	group := types.NewJID("120363000000001", types.GroupServer)
+	cli := NewClient(&store.Device{LIDs: store.NoopDevice.LIDs, Contacts: store.NoopDevice.Contacts}, nil)
+	installIQResponder(t, cli, func(node *waBinary.Node) *waBinary.Node {
+		return &waBinary.Node{
+			Tag:     "iq",
+			Attrs:   waBinary.Attrs{"id": node.Attrs["id"], "type": "result"},
+			Content: []waBinary.Node{{Tag: "group", Attrs: waBinary.Attrs{"id": group.User}}},
+		}
+	})
+	var updates sync.WaitGroup
+	updates.Go(func() {
+		for range 200 {
+			cli.updateGroupParticipantCache(&events.GroupInfo{
+				JID: group, Ephemeral: &types.GroupEphemeral{IsEphemeral: true, DisappearingTimer: 60},
+			})
+		}
+	})
+	for range 200 {
+		if err := cli.SetGroupDescription(t.Context(), group, "new"); err != nil {
+			t.Error(err)
+			break
+		}
+	}
+	updates.Wait()
 }

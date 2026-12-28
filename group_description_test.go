@@ -38,7 +38,10 @@ type fakeGroupDescriptionClient struct {
 	sendErrors   []error
 }
 
-func (fake *fakeGroupDescriptionClient) getGroupInfo(_ context.Context, jid types.JID, _ bool) (*types.GroupInfo, error) {
+func (fake *fakeGroupDescriptionClient) getGroupInfo(_ context.Context, jid types.JID, lockCache bool) (*types.GroupInfo, error) {
+	if !lockCache {
+		return nil, errors.New("group info requested without locking the group cache")
+	}
 	fake.infoRequests = append(fake.infoRequests, jid)
 	results := fake.groupInfos[jid]
 	if len(results) == 0 {

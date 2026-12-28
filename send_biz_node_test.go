@@ -2,6 +2,7 @@ package whatsmeow
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"testing"
 
@@ -9,6 +10,7 @@ import (
 
 	waBinary "github.com/polymorfa/hypermeow/binary"
 	"github.com/polymorfa/hypermeow/proto/waE2E"
+	"github.com/polymorfa/hypermeow/store"
 	"github.com/polymorfa/hypermeow/types"
 	"github.com/polymorfa/hypermeow/types/events"
 	waLog "github.com/polymorfa/hypermeow/util/log"
@@ -90,7 +92,9 @@ func TestGeneratedBizNode(t *testing.T) {
 		{"view once v2 extension list", &waE2E.Message{ViewOnceMessageV2Extension: futureProof(testList())}, []waBinary.Node{listBiz}},
 		{"document with caption list", docWithCaption(testList()), []waBinary.Node{listBiz}},
 		{"device sent list", deviceSent(testList()), []waBinary.Node{listBiz}},
-		{"device sent document with caption buttons", deviceSent(docWithCaption(testButtons())), []waBinary.Node{buttonsBiz}},
+		{"device sent buttons", deviceSent(testButtons()), []waBinary.Node{buttonsBiz}},
+		{"document with caption buttons", docWithCaption(testButtons()), nil},
+		{"device sent document with caption buttons", deviceSent(docWithCaption(testButtons())), nil},
 		{"button responses", &waE2E.Message{ButtonsResponseMessage: &waE2E.ButtonsResponseMessage{}}, nil},
 		{"text", &waE2E.Message{Conversation: proto.String("hi")}, nil},
 		{"empty ephemeral wrapper", &waE2E.Message{EphemeralMessage: &waE2E.FutureProofMessage{}}, nil},
@@ -292,4 +296,31 @@ func mustMarshal(t *testing.T, m *waE2E.Message) []byte {
 		t.Fatal(err)
 	}
 	return buf
+}
+
+// Buttons in a documentWithCaptionMessage, as whatsmiau sends them, need the caller's biz node.
+func TestSendMessageButtonsRequireCallerBizNode(t *testing.T) {
+	cli := &Client{Store: &store.Device{}}
+	to := types.NewJID("123", types.DefaultUserServer)
+	biz, other := []waBinary.Node{nativeFlowBiz}, []waBinary.Node{{Tag: "bot"}}
+	tests := []struct {
+		name    string
+		message *waE2E.Message
+		extra   SendRequestExtra
+		want    error
+	}{
+		{"wrapped without biz", docWithCaption(testButtons()), SendRequestExtra{}, ErrButtonsMessageUnsupported},
+		{"wrapped with another node", docWithCaption(testButtons()), SendRequestExtra{AdditionalNodes: &other}, ErrButtonsMessageUnsupported},
+		// Not refused: it reaches the login check.
+		{"wrapped with biz", docWithCaption(testButtons()), SendRequestExtra{AdditionalNodes: &biz}, ErrNotLoggedIn},
+		{"plain with biz", testButtons(), SendRequestExtra{AdditionalNodes: &biz}, ErrButtonsMessageUnsupported},
+		{"wrapped list", docWithCaption(testList()), SendRequestExtra{}, ErrNotLoggedIn},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := cli.SendMessage(t.Context(), to, tt.message, tt.extra); !errors.Is(err, tt.want) {
+				t.Fatalf("got %v, want %v", err, tt.want)
+			}
+		})
+	}
 }

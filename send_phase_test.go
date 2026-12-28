@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/polymorfa/hypermeow/proto/waE2E"
 	waSocket "github.com/polymorfa/hypermeow/socket"
@@ -138,5 +139,36 @@ func TestMarkMessageTransmissionAttemptedOnlyForMessageNodes(t *testing.T) {
 	markMessageFrameWriteSucceeded(ctx, "message")
 	if !phase.messageFrameWriteSucceeded {
 		t.Fatal("successful message node write should be recorded")
+	}
+}
+
+func TestShadowRelayDeliveryStatus(t *testing.T) {
+	channel := types.NewJID("120363000000001", types.NewsletterServer)
+	message := &waE2E.Message{Conversation: new("post")}
+	send := func(ctx context.Context, relay *fakeShadowRelay) error {
+		cli := newTestShadow(t, relay)
+		cli.Store.ID = &types.JID{User: "123", Server: types.DefaultUserServer}
+		_, err := cli.SendMessageWithDeliveryStatus(ctx, channel, message, SendRequestExtra{Timeout: 5 * time.Millisecond})
+		return err
+	}
+
+	relay := &fakeShadowRelay{}
+	err := send(t.Context(), relay)
+	if relay.sentCount() != 1 || !errors.Is(err, ErrMessageTimedOut) || !errors.Is(err, ErrMessageDeliveryUnknown) || errors.Is(err, ErrMessageNotSent) {
+		t.Fatalf("accepted by the relay without an ack: sends=%d err=%v", relay.sentCount(), err)
+	}
+
+	relayErr := errors.New("relay failed")
+	err = send(t.Context(), &fakeShadowRelay{sendErr: relayErr})
+	if !errors.Is(err, relayErr) || !errors.Is(err, ErrMessageDeliveryUnknown) {
+		t.Fatalf("relay failure: %v", err)
+	}
+
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	relay = &fakeShadowRelay{}
+	err = send(canceled, relay)
+	if relay.sentCount() != 0 || !errors.Is(err, context.Canceled) || !errors.Is(err, ErrMessageNotSent) {
+		t.Fatalf("canceled before the relay: sends=%d err=%v", relay.sentCount(), err)
 	}
 }

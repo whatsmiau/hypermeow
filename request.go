@@ -228,7 +228,9 @@ func (cli *Client) retryFrame(
 		return nil, err
 	}
 
-	cli.socketLock.RLock()
+	if err := cli.rLockSocket(ctx); err != nil {
+		return nil, err
+	}
 	sock := cli.socket
 	cli.socketLock.RUnlock()
 	if sock == nil {
