@@ -3,14 +3,19 @@ package whatsmeow
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
+	_ "github.com/mattn/go-sqlite3"
 	"google.golang.org/protobuf/proto"
 
 	waBinary "github.com/polymorfa/hypermeow/binary"
+	"github.com/polymorfa/hypermeow/proto/waAdv"
 	"github.com/polymorfa/hypermeow/proto/waE2E"
 	"github.com/polymorfa/hypermeow/store"
+	"github.com/polymorfa/hypermeow/store/sqlstore"
 	"github.com/polymorfa/hypermeow/types"
 	"github.com/polymorfa/hypermeow/types/events"
 	waLog "github.com/polymorfa/hypermeow/util/log"
@@ -314,6 +319,7 @@ func TestSendMessageButtonsRequireCallerBizNode(t *testing.T) {
 		// Not refused: it reaches the login check.
 		{"wrapped with biz", docWithCaption(testButtons()), SendRequestExtra{AdditionalNodes: &biz}, ErrNotLoggedIn},
 		{"plain with biz", testButtons(), SendRequestExtra{AdditionalNodes: &biz}, ErrButtonsMessageUnsupported},
+		{"peer with biz", docWithCaption(testButtons()), SendRequestExtra{AdditionalNodes: &biz, Peer: true}, ErrButtonsMessageUnsupported},
 		{"wrapped list", docWithCaption(testList()), SendRequestExtra{}, ErrNotLoggedIn},
 	}
 	for _, tt := range tests {
@@ -322,5 +328,76 @@ func TestSendMessageButtonsRequireCallerBizNode(t *testing.T) {
 				t.Fatalf("got %v, want %v", err, tt.want)
 			}
 		})
+	}
+}
+
+// The channel send path carries no additional nodes, so the caller's biz node would be lost.
+func TestChannelRefusesButtonsWithCallerBizNode(t *testing.T) {
+	relay := &fakeShadowRelay{}
+	cli := newTestShadow(t, relay)
+	cli.Store.ID = &types.JID{User: "123", Server: types.DefaultUserServer}
+	channel := types.NewJID("120363000000001", types.NewsletterServer)
+	biz := []waBinary.Node{nativeFlowBiz}
+	extra := SendRequestExtra{AdditionalNodes: &biz, Timeout: 5 * time.Millisecond}
+	if _, err := cli.SendMessage(t.Context(), channel, docWithCaption(testButtons()), extra); !errors.Is(err, ErrButtonsMessageUnsupported) || relay.sentCount() != 0 {
+		t.Fatalf("buttons: sends=%d err=%v", relay.sentCount(), err)
+	}
+	if _, err := cli.SendMessage(t.Context(), channel, &waE2E.Message{Conversation: proto.String("post")}, extra); !errors.Is(err, ErrMessageTimedOut) || relay.sentCount() != 1 {
+		t.Fatalf("text: sends=%d err=%v", relay.sentCount(), err)
+	}
+}
+
+// Only the in-memory cache keeps the caller's biz node. Buttons that need it must not be retried
+// from the retry store or GetMessageForRetry, while lists still are.
+func TestRetryRefusesButtonsWithoutCallerBizNode(t *testing.T) {
+	ctx := t.Context()
+	container, err := sqlstore.New(ctx, "sqlite3", "file:"+filepath.Join(t.TempDir(), "retry.db")+"?_foreign_keys=on", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer container.Close()
+	device := container.NewDevice()
+	device.ID = &types.JID{User: "123", Device: 1, Server: types.DefaultUserServer}
+	device.Account = &waAdv.ADVSignedDeviceIdentity{
+		Details: []byte{1}, AccountSignatureKey: make([]byte, 32), AccountSignature: make([]byte, 64), DeviceSignature: make([]byte, 64),
+	}
+	if err = device.Save(ctx); err != nil {
+		t.Fatal(err)
+	}
+	chat := types.NewJID("5511999999999", types.DefaultUserServer)
+	newClient := func(useStore bool) *Client {
+		cli := NewClient(device, nil)
+		cli.UseRetryMessageStore = useStore
+		return cli
+	}
+	retry := func(cli *Client, id string) error {
+		return cli.handleRetryReceipt(ctx, &events.Receipt{MessageSource: types.MessageSource{Chat: chat, Sender: chat}}, &waBinary.Node{
+			Tag:     "receipt",
+			Attrs:   waBinary.Attrs{"id": id, "from": chat, "type": "retry"},
+			Content: []waBinary.Node{{Tag: "retry", Attrs: waBinary.Attrs{"id": id, "t": "1", "count": "1"}}},
+		})
+	}
+
+	original := newClient(true)
+	biz := []waBinary.Node{nativeFlowBiz}
+	if err = original.addRecentMessageWithBiz(ctx, chat, "BUTTONS", docWithCaption(testButtons()), nil, callerBizNodes(&biz)); err != nil {
+		t.Fatal(err)
+	}
+	if err = original.addRecentMessage(ctx, chat, "LIST", docWithCaption(testList()), nil); err != nil {
+		t.Fatal(err)
+	}
+	// These retries are allowed, so they go on until they need the missing socket.
+	restarted := newClient(true)
+	for name, err := range map[string]error{"cached buttons": retry(original, "BUTTONS"), "stored list": retry(restarted, "LIST")} {
+		if !errors.Is(err, ErrNotConnected) {
+			t.Errorf("%s: got %v, want ErrNotConnected", name, err)
+		}
+	}
+	callback := newClient(false)
+	callback.GetMessageForRetry = func(types.JID, types.JID, types.MessageID) *waE2E.Message { return docWithCaption(testButtons()) }
+	for name, cli := range map[string]*Client{"store": restarted, "callback": callback} {
+		if err := retry(cli, "BUTTONS"); !errors.Is(err, ErrButtonsMessageUnsupported) {
+			t.Errorf("%s: got %v, want ErrButtonsMessageUnsupported", name, err)
+		}
 	}
 }

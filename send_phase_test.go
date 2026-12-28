@@ -158,10 +158,11 @@ func TestShadowRelayDeliveryStatus(t *testing.T) {
 		t.Fatalf("accepted by the relay without an ack: sends=%d err=%v", relay.sentCount(), err)
 	}
 
-	relayErr := errors.New("relay failed")
-	err = send(t.Context(), &fakeShadowRelay{sendErr: relayErr})
-	if !errors.Is(err, relayErr) || !errors.Is(err, ErrMessageDeliveryUnknown) {
-		t.Fatalf("relay failure: %v", err)
+	for _, relayErr := range []error{errors.New("relay failed"), waSocket.ErrSocketClosed, waSocket.ErrFrameTooLarge} {
+		err = send(t.Context(), &fakeShadowRelay{sendErr: relayErr})
+		if !errors.Is(err, relayErr) || !errors.Is(err, ErrMessageDeliveryUnknown) || errors.Is(err, ErrMessageNotSent) {
+			t.Fatalf("relay failure %q: %v", relayErr, err)
+		}
 	}
 
 	canceled, cancel := context.WithCancel(t.Context())

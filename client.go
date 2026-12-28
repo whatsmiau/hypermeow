@@ -1374,9 +1374,7 @@ func (cli *Client) sendNodeAndGetData(ctx context.Context, node waBinary.Node) (
 					return payload, err
 				}
 			}
-			// The relay doesn't report whether a failed call reached the
-			// transport, so any call counts as an attempt.
-			markMessageTransmissionAttempted(ctx, node.Tag)
+			markMessageSentToRelay(ctx, node.Tag)
 			if err = cli.shadowRelay.SendNode(ctx, payload); err == nil {
 				markMessageFrameWriteSucceeded(ctx, node.Tag)
 			}

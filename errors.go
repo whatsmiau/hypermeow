@@ -217,7 +217,8 @@ var (
 	// one sent with native flow business metadata and the phone apps don't render one from a
 	// non-hosted sender. Send an interactiveMessage with native flow buttons instead, for example
 	// with BuildBusinessNativeFlowButtonsMessage. A buttonsMessage in another wrapper, such as
-	// documentWithCaptionMessage, is only accepted with a biz node in SendRequestExtra.AdditionalNodes.
+	// documentWithCaptionMessage, is only accepted with a biz node in SendRequestExtra.AdditionalNodes,
+	// and never in channels or peer messages, which don't send those nodes.
 	ErrButtonsMessageUnsupported = errors.New("buttonsMessage is not supported: send an interactiveMessage with native flow buttons")
 	ErrServerReturnedError       = errors.New("server returned error")
 	ErrInvalidInlineBotID        = errors.New("invalid inline bot ID")

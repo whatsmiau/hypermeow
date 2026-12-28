@@ -149,6 +149,9 @@ type sendMessagePhase struct {
 	messageTransmissionAttempted      bool
 	messageFrameWriteSucceeded        bool
 	messageRetryAfterUnconfirmedWrite bool
+	// messageSentToRelay is set once a ShadowRelay was called. Unlike a local
+	// socket, its errors never prove that nothing was sent.
+	messageSentToRelay bool
 }
 
 type sendMessageDeliveryStatus interface {
@@ -162,6 +165,17 @@ func markMessageTransmissionAttempted(ctx context.Context, nodeTag string) {
 	phase, ok := ctx.Value(sendMessagePhaseContextKey{}).(*sendMessagePhase)
 	if ok {
 		phase.messageTransmissionAttempted = true
+	}
+}
+
+func markMessageSentToRelay(ctx context.Context, nodeTag string) {
+	if nodeTag != "message" {
+		return
+	}
+	phase, ok := ctx.Value(sendMessagePhaseContextKey{}).(*sendMessagePhase)
+	if ok {
+		phase.messageTransmissionAttempted = true
+		phase.messageSentToRelay = true
 	}
 }
 
@@ -197,7 +211,7 @@ func wrapMessageSendError(err error, phase *sendMessagePhase) error {
 			}
 			return err
 		}
-		if !phase.messageFrameWriteSucceeded && (errors.Is(err, waSocket.ErrFrameTooLarge) || errors.Is(err, waSocket.ErrSocketClosed)) {
+		if !phase.messageSentToRelay && !phase.messageFrameWriteSucceeded && (errors.Is(err, waSocket.ErrFrameTooLarge) || errors.Is(err, waSocket.ErrSocketClosed)) {
 			return &MessageNotSentError{cause: err}
 		}
 		return &MessageDeliveryUnknownError{cause: err}
@@ -320,7 +334,12 @@ func (cli *Client) sendMessage(ctx context.Context, to types.JID, message *waE2E
 		err = ErrRecipientADJID
 		return
 	}
-	if isUnsupportedButtonsMessage(message, req.AdditionalNodes) {
+	extraNodes := req.AdditionalNodes
+	if req.Peer || to.Server == types.NewsletterServer {
+		// These paths don't send additional nodes.
+		extraNodes = nil
+	}
+	if isUnsupportedButtonsMessage(message, extraNodes) {
 		err = ErrButtonsMessageUnsupported
 		return
 	}
@@ -1143,12 +1162,8 @@ func getButtonTypeFromMessage(msg *waE2E.Message) string {
 		return "template"
 	case msg.ButtonsMessage != nil:
 		// SendMessage refuses a new buttonsMessage. This only serves retry
-		// receipts for one sent before that. Other wrappers are only sent
-		// with the caller's own biz node.
-		if sent := original.GetDeviceSentMessage().GetMessage(); sent != nil {
-			original = sent
-		}
-		if unwrapBusinessMessage(original).GetButtonsMessage() == nil {
+		// receipts for one sent before that.
+		if buttonsNeedCallerBizNode(original) {
 			return ""
 		}
 		return "buttons"
@@ -1164,14 +1179,22 @@ func getButtonTypeFromMessage(msg *waE2E.Message) string {
 }
 
 // isUnsupportedButtonsMessage reports whether SendMessage must refuse a message. A buttonsMessage
-// is always refused plain or in a view-once or ephemeral wrapper. In any other wrapper, such as
-// documentWithCaptionMessage, it is refused unless the caller adds its own <biz> node.
+// is always refused plain or in a view-once or ephemeral wrapper. In any other wrapper it is
+// refused unless the nodes sent with it include the caller's own <biz> node.
 func isUnsupportedButtonsMessage(msg *waE2E.Message, additionalNodes *[]waBinary.Node) bool {
 	if unwrapBusinessMessage(msg).GetButtonsMessage() != nil {
 		return true
 	}
-	return events.UnwrapMessage(msg).GetButtonsMessage() != nil &&
-		(additionalNodes == nil || !hasBizNode(*additionalNodes))
+	return buttonsNeedCallerBizNode(msg) && (additionalNodes == nil || !hasBizNode(*additionalNodes))
+}
+
+// buttonsNeedCallerBizNode reports whether a message carries a buttonsMessage in a wrapper such as
+// documentWithCaptionMessage. No <biz> node is generated for one, neither on send nor on retry.
+func buttonsNeedCallerBizNode(msg *waE2E.Message) bool {
+	if sent := msg.GetDeviceSentMessage().GetMessage(); sent != nil {
+		msg = sent
+	}
+	return events.UnwrapMessage(msg).GetButtonsMessage() != nil && unwrapBusinessMessage(msg).GetButtonsMessage() == nil
 }
 
 // unwrapBusinessMessage follows only the view-once and ephemeral wrappers.

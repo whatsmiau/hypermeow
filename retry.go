@@ -46,7 +46,8 @@ type RecentMessage struct {
 	fb *waMsgApplication.MessageApplication
 	// bizNodes are the biz nodes the caller sent with the original message.
 	// Only kept in the in-memory cache: messages loaded from the retry store or
-	// GetMessageForRetry fall back to the generated biz node.
+	// GetMessageForRetry fall back to the generated biz node, or are not retried
+	// if they need the caller's (see buttonsNeedCallerBizNode).
 	bizNodes []waBinary.Node
 }
 
@@ -330,6 +331,9 @@ func (cli *Client) handleRetryReceipt(ctx context.Context, receipt *events.Recei
 		return err
 	} else if msg == nil {
 		return fmt.Errorf("couldn't find message %s", messageID)
+	}
+	if len(msg.bizNodes) == 0 && buttonsNeedCallerBizNode(msg.wa) {
+		return fmt.Errorf("can't retry %s without its original biz node: %w", messageID, ErrButtonsMessageUnsupported)
 	}
 	if cli.isShadow() && msg.fb != nil {
 		return ErrShadowV3Unsupported
