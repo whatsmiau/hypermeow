@@ -216,9 +216,9 @@ var (
 	// ErrButtonsMessageUnsupported is returned for an outgoing buttonsMessage. WhatsApp Web drops
 	// one sent with native flow business metadata and the phone apps don't render one from a
 	// non-hosted sender. Send an interactiveMessage with native flow buttons instead, for example
-	// with BuildBusinessNativeFlowButtonsMessage. A buttonsMessage in another wrapper, such as
-	// documentWithCaptionMessage, is only accepted with a biz node in SendRequestExtra.AdditionalNodes,
-	// and never in channels or peer messages, which don't send those nodes.
+	// with BuildBusinessNativeFlowButtonsMessage. The only form accepted is a buttonsMessage directly
+	// in a documentWithCaptionMessage with a biz node in SendRequestExtra.AdditionalNodes, and not in
+	// channels or peer messages, which don't send those nodes.
 	ErrButtonsMessageUnsupported = errors.New("buttonsMessage is not supported: send an interactiveMessage with native flow buttons")
 	ErrServerReturnedError       = errors.New("server returned error")
 	ErrInvalidInlineBotID        = errors.New("invalid inline bot ID")

@@ -30,6 +30,7 @@ import (
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/random"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 
 	waBinary "github.com/polymorfa/hypermeow/binary"
 	"github.com/polymorfa/hypermeow/proto/waAICommon"
@@ -200,14 +201,17 @@ func wrapMessageSendError(err error, phase *sendMessagePhase) error {
 	if err == nil || phase == nil {
 		return err
 	}
+	if phase.messageSentToRelay && !phase.messageFrameWriteSucceeded {
+		// The relay call itself failed: whatever error it returned, the message may have been sent.
+		if errors.Is(err, ErrMessageNotSent) {
+			err = errors.New(err.Error())
+		}
+		return &MessageDeliveryUnknownError{cause: err}
+	}
 	if phase.messageTransmissionAttempted {
 		var deliveryErr sendMessageDeliveryStatus
 		if errors.As(err, &deliveryErr) {
 			return err
-		}
-		if phase.messageSentToRelay && !phase.messageFrameWriteSucceeded {
-			// The relay call itself failed, so there is no ack to trust.
-			return &MessageDeliveryUnknownError{cause: err}
 		}
 		if errors.Is(err, ErrServerReturnedError) {
 			if phase.messageRetryAfterUnconfirmedWrite {
@@ -338,9 +342,7 @@ func (cli *Client) sendMessage(ctx context.Context, to types.JID, message *waE2E
 		err = ErrRecipientADJID
 		return
 	}
-	// Peer and channel messages are sent without additional nodes.
-	carriesNodes := !req.Peer && to.Server != types.NewsletterServer
-	if isUnsupportedButtonsMessage(message, req.AdditionalNodes) || (!carriesNodes && containsButtonsMessage(message)) {
+	if containsButtonsMessage(message) && !isSupportedButtonsMessage(to, message, req) {
 		err = ErrButtonsMessageUnsupported
 		return
 	}
@@ -1164,6 +1166,10 @@ func getButtonTypeFromMessage(msg *waE2E.Message) string {
 	case msg.ButtonsMessage != nil:
 		// SendMessage refuses a new buttonsMessage. This only serves retry
 		// receipts for one sent before that.
+		if sent := original.GetDeviceSentMessage().GetMessage(); sent != nil {
+			// Added by handleRetryReceipt for our own devices.
+			original = sent
+		}
 		if buttonsNeedCallerBizNode(original) {
 			return ""
 		}
@@ -1179,39 +1185,38 @@ func getButtonTypeFromMessage(msg *waE2E.Message) string {
 	}
 }
 
-// isUnsupportedButtonsMessage reports whether SendMessage must refuse a message. A buttonsMessage
-// is always refused plain or in a view-once or ephemeral wrapper. In any other wrapper it is
-// refused unless the nodes sent with it include the caller's own <biz> node.
-func isUnsupportedButtonsMessage(msg *waE2E.Message, additionalNodes *[]waBinary.Node) bool {
-	if unwrapBusinessMessage(msg).GetButtonsMessage() != nil {
-		return true
-	}
-	return events.UnwrapMessage(msg).GetButtonsMessage() != nil &&
-		(additionalNodes == nil || !hasBizNode(*additionalNodes))
-}
-
-// containsButtonsMessage reports whether a message carries a buttonsMessage in any wrapper,
-// including as the new content of an edit.
+// containsButtonsMessage reports whether a message carries a buttonsMessage, plain, in any wrapper
+// or as the new content of an edit. Quoted messages don't count.
 func containsButtonsMessage(msg *waE2E.Message) bool {
-	for {
-		msg = events.UnwrapMessage(msg)
-		if edited := msg.GetProtocolMessage().GetEditedMessage(); edited != nil {
-			msg = edited
-		} else if status := msg.GetGroupStatusMessage().GetMessage(); status != nil {
-			msg = status
-		} else {
-			return msg.GetButtonsMessage() != nil
-		}
+	if msg == nil {
+		return false
 	}
+	found := msg.ButtonsMessage != nil || containsButtonsMessage(msg.GetProtocolMessage().GetEditedMessage())
+	msg.ProtoReflect().Range(func(field protoreflect.FieldDescriptor, value protoreflect.Value) bool {
+		if !found && field.Message() != nil && !field.IsList() && !field.IsMap() {
+			if wrapper, ok := value.Message().Interface().(interface{ GetMessage() *waE2E.Message }); ok {
+				found = containsButtonsMessage(wrapper.GetMessage())
+			}
+		}
+		return !found
+	})
+	return found
 }
 
-// buttonsNeedCallerBizNode reports whether a message carries a buttonsMessage in a wrapper such as
-// documentWithCaptionMessage. No <biz> node is generated for one, neither on send nor on retry.
+// isSupportedButtonsMessage reports whether SendMessage accepts a message with a buttonsMessage.
+// The only supported form is directly in a documentWithCaptionMessage, with the caller's own <biz>
+// node, to a destination that additional nodes are sent to.
+func isSupportedButtonsMessage(to types.JID, msg *waE2E.Message, req SendRequestExtra) bool {
+	return msg.GetDocumentWithCaptionMessage().GetMessage().GetButtonsMessage() != nil &&
+		req.AdditionalNodes != nil && hasBizNode(*req.AdditionalNodes) &&
+		!req.Peer && to.Server != types.NewsletterServer
+}
+
+// buttonsNeedCallerBizNode reports whether a sent message has a buttonsMessage that can't be retried
+// without the caller's <biz> node. One is only generated for the forms sent before SendMessage
+// refused them: plain or in a view-once or ephemeral wrapper.
 func buttonsNeedCallerBizNode(msg *waE2E.Message) bool {
-	if sent := msg.GetDeviceSentMessage().GetMessage(); sent != nil {
-		msg = sent
-	}
-	return events.UnwrapMessage(msg).GetButtonsMessage() != nil && unwrapBusinessMessage(msg).GetButtonsMessage() == nil
+	return containsButtonsMessage(msg) && unwrapBusinessMessage(msg).GetButtonsMessage() == nil
 }
 
 // unwrapBusinessMessage follows only the view-once and ephemeral wrappers.

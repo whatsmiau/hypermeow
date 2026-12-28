@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	waBinary "github.com/polymorfa/hypermeow/binary"
+	"github.com/polymorfa/hypermeow/store"
 	"github.com/polymorfa/hypermeow/types"
 )
 
@@ -351,5 +352,56 @@ func TestSetGroupDescriptionDoesNotRetryRateLimit(t *testing.T) {
 	}
 	if len(fake.sends) != 1 || len(fake.infoRequests) != 1 {
 		t.Fatalf("rate limit must not be retried: info=%#v sends=%#v", fake.infoRequests, fake.sends)
+	}
+}
+
+// Group info about another group must stop the update at any of the three queries.
+func TestSetGroupDescriptionRejectsAnotherGroupsInfo(t *testing.T) {
+	group, parent := types.NewJID("1", types.GroupServer), types.NewJID("3", types.GroupServer)
+	info := func(id string, children ...waBinary.Node) waBinary.Node {
+		return waBinary.Node{Tag: "group", Attrs: waBinary.Attrs{"id": id}, Content: children}
+	}
+	announcement := []waBinary.Node{{Tag: "default_sub_group"}, {Tag: "linked_parent", Attrs: waBinary.Attrs{"jid": parent}}}
+	tests := []struct {
+		name      string
+		responses []waBinary.Node
+		wantSets  int
+		wantErr   bool
+	}{
+		{"group", []waBinary.Node{info("2", announcement...)}, 0, true},
+		{"parent", []waBinary.Node{info("1", announcement...), info("4", waBinary.Node{Tag: "parent"})}, 0, true},
+		{"after conflict", []waBinary.Node{info("1"), info("2")}, 1, true},
+		{"right parent", []waBinary.Node{info("1", announcement...), info("3", waBinary.Node{Tag: "parent"})}, 1, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cli := NewClient(&store.Device{LIDs: store.NoopDevice.LIDs, Contacts: store.NoopDevice.Contacts}, nil)
+			sets, gets := 0, 0
+			installIQResponder(t, cli, func(node *waBinary.Node) *waBinary.Node {
+				resp := &waBinary.Node{Tag: "iq", Attrs: waBinary.Attrs{"id": node.Attrs["id"], "type": "result"}}
+				if node.Attrs["type"] == "set" {
+					sets++
+					if tt.wantErr {
+						resp.Attrs["type"] = "error"
+						resp.Content = []waBinary.Node{{Tag: "error", Attrs: waBinary.Attrs{"code": "409", "text": "conflict"}}}
+					} else if to := node.AttrGetter().JID("to"); to != parent {
+						t.Errorf("description sent to %s, want %s", to, parent)
+					}
+					return resp
+				}
+				resp.Content = []waBinary.Node{tt.responses[gets]}
+				gets++
+				return resp
+			})
+			err := cli.SetGroupDescription(t.Context(), group, "new")
+			if (err != nil) != tt.wantErr || sets != tt.wantSets || gets != len(tt.responses) {
+				t.Fatalf("err=%v sets=%d gets=%d", err, sets, gets)
+			}
+			for jid := range cli.groupCache {
+				if jid != group && jid != parent {
+					t.Fatalf("cached the info of %s", jid)
+				}
+			}
+		})
 	}
 }

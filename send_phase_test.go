@@ -3,6 +3,8 @@ package whatsmeow
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -167,6 +169,17 @@ func TestShadowRelayDeliveryStatus(t *testing.T) {
 		err = send(t.Context(), &fakeShadowRelay{sendErr: relayErr})
 		if !errors.Is(err, relayErr) || !errors.Is(err, ErrMessageDeliveryUnknown) || errors.Is(err, ErrMessageNotSent) {
 			t.Fatalf("relay failure %q: %v", relayErr, err)
+		}
+	}
+
+	for _, relayErr := range []error{&MessageNotSentError{}, fmt.Errorf("relay: %w", &MessageNotSentError{cause: ErrNotConnected}), &MessageStoreError{}} {
+		err = send(t.Context(), &fakeShadowRelay{sendErr: relayErr})
+		var status sendMessageDeliveryStatus
+		if !errors.Is(err, ErrMessageDeliveryUnknown) || errors.Is(err, ErrMessageNotSent) || !errors.As(err, &status) || status.SendMessageDeliveryStatus() != "unknown" {
+			t.Fatalf("typed relay failure %q: %v", relayErr, err)
+		}
+		if !strings.Contains(err.Error(), relayErr.Error()) {
+			t.Fatalf("lost the relay error %q: %v", relayErr, err)
 		}
 	}
 

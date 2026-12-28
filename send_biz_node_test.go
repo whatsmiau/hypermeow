@@ -320,6 +320,15 @@ func TestSendMessageButtonsRequireCallerBizNode(t *testing.T) {
 		{"wrapped with biz", docWithCaption(testButtons()), SendRequestExtra{AdditionalNodes: &biz}, ErrNotLoggedIn},
 		{"device sent without biz", deviceSent(testButtons()), SendRequestExtra{}, ErrButtonsMessageUnsupported},
 		{"plain with biz", testButtons(), SendRequestExtra{AdditionalNodes: &biz}, ErrButtonsMessageUnsupported},
+		{"device sent with biz", deviceSent(docWithCaption(testButtons())), SendRequestExtra{AdditionalNodes: &biz}, ErrButtonsMessageUnsupported},
+		{"group status with biz", &waE2E.Message{GroupStatusMessage: futureProof(testButtons())}, SendRequestExtra{AdditionalNodes: &biz}, ErrButtonsMessageUnsupported},
+		{"wrapper not followed by UnwrapMessage", &waE2E.Message{StatusMentionMessage: futureProof(testButtons())}, SendRequestExtra{}, ErrButtonsMessageUnsupported},
+		{"edit", cli.BuildEdit(to, "ID", docWithCaption(testButtons())), SendRequestExtra{}, ErrButtonsMessageUnsupported},
+		{"edit with biz", cli.BuildEdit(to, "ID", docWithCaption(testButtons())), SendRequestExtra{AdditionalNodes: &biz}, ErrButtonsMessageUnsupported},
+		{"text edit", cli.BuildEdit(to, "ID", &waE2E.Message{Conversation: proto.String("hi")}), SendRequestExtra{}, ErrNotLoggedIn},
+		{"reply to buttons", &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+			Text: proto.String("hi"), ContextInfo: &waE2E.ContextInfo{QuotedMessage: docWithCaption(testButtons())},
+		}}, SendRequestExtra{}, ErrNotLoggedIn},
 		{"peer with biz", docWithCaption(testButtons()), SendRequestExtra{AdditionalNodes: &biz, Peer: true}, ErrButtonsMessageUnsupported},
 		{"wrapped list", docWithCaption(testList()), SendRequestExtra{}, ErrNotLoggedIn},
 	}
@@ -405,11 +414,29 @@ func TestRetryRefusesButtonsWithoutCallerBizNode(t *testing.T) {
 			t.Errorf("%s: got %v, want ErrNotConnected", name, err)
 		}
 	}
-	callback := newClient(false)
-	callback.GetMessageForRetry = func(types.JID, types.JID, types.MessageID) *waE2E.Message { return docWithCaption(testButtons()) }
-	for name, cli := range map[string]*Client{"store": restarted, "callback": callback} {
-		if err := retry(cli, "BUTTONS"); !errors.Is(err, ErrButtonsMessageUnsupported) {
+	if err := retry(restarted, "BUTTONS"); !errors.Is(err, ErrButtonsMessageUnsupported) {
+		t.Errorf("store: got %v, want ErrButtonsMessageUnsupported", err)
+	}
+	for name, message := range map[string]*waE2E.Message{
+		"document with caption": docWithCaption(testButtons()),
+		"device sent":           deviceSent(testButtons()),
+		"group status":          {GroupStatusMessage: futureProof(testButtons())},
+		"edit":                  original.BuildEdit(chat, "ID", docWithCaption(testButtons())),
+	} {
+		callback := newClient(false)
+		callback.GetMessageForRetry = func(types.JID, types.JID, types.MessageID) *waE2E.Message { return message }
+		callback.PreRetryCallback = func(*events.Receipt, types.MessageID, int, *waE2E.Message) bool {
+			t.Errorf("%s: reached PreRetryCallback", name)
+			return false
+		}
+		if err := retry(callback, "CALLBACK"); !errors.Is(err, ErrButtonsMessageUnsupported) {
 			t.Errorf("%s: got %v, want ErrButtonsMessageUnsupported", name, err)
 		}
+	}
+	// Plain buttons sent before SendMessage refused them keep their generated biz node.
+	old := newClient(false)
+	old.GetMessageForRetry = func(types.JID, types.JID, types.MessageID) *waE2E.Message { return testButtons() }
+	if err := retry(old, "OLD"); !errors.Is(err, ErrNotConnected) {
+		t.Errorf("old plain buttons: got %v, want ErrNotConnected", err)
 	}
 }
