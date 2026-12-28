@@ -318,6 +318,7 @@ func TestSendMessageButtonsRequireCallerBizNode(t *testing.T) {
 		{"wrapped with another node", docWithCaption(testButtons()), SendRequestExtra{AdditionalNodes: &other}, ErrButtonsMessageUnsupported},
 		// Not refused: it reaches the login check.
 		{"wrapped with biz", docWithCaption(testButtons()), SendRequestExtra{AdditionalNodes: &biz}, ErrNotLoggedIn},
+		{"device sent without biz", deviceSent(testButtons()), SendRequestExtra{}, ErrButtonsMessageUnsupported},
 		{"plain with biz", testButtons(), SendRequestExtra{AdditionalNodes: &biz}, ErrButtonsMessageUnsupported},
 		{"peer with biz", docWithCaption(testButtons()), SendRequestExtra{AdditionalNodes: &biz, Peer: true}, ErrButtonsMessageUnsupported},
 		{"wrapped list", docWithCaption(testList()), SendRequestExtra{}, ErrNotLoggedIn},
@@ -339,11 +340,22 @@ func TestChannelRefusesButtonsWithCallerBizNode(t *testing.T) {
 	channel := types.NewJID("120363000000001", types.NewsletterServer)
 	biz := []waBinary.Node{nativeFlowBiz}
 	extra := SendRequestExtra{AdditionalNodes: &biz, Timeout: 5 * time.Millisecond}
-	if _, err := cli.SendMessage(t.Context(), channel, docWithCaption(testButtons()), extra); !errors.Is(err, ErrButtonsMessageUnsupported) || relay.sentCount() != 0 {
-		t.Fatalf("buttons: sends=%d err=%v", relay.sentCount(), err)
+	for name, message := range map[string]*waE2E.Message{
+		"document with caption":      docWithCaption(testButtons()),
+		"device sent":                deviceSent(testButtons()),
+		"edit":                       cli.BuildEdit(channel, "POST", testButtons()),
+		"edit document with caption": cli.BuildEdit(channel, "POST", docWithCaption(testButtons())),
+		"group status":               {GroupStatusMessage: futureProof(testButtons())},
+	} {
+		if _, err := cli.SendMessage(t.Context(), channel, message, extra); !errors.Is(err, ErrButtonsMessageUnsupported) || relay.sentCount() != 0 {
+			t.Fatalf("%s: sends=%d err=%v", name, relay.sentCount(), err)
+		}
 	}
-	if _, err := cli.SendMessage(t.Context(), channel, &waE2E.Message{Conversation: proto.String("post")}, extra); !errors.Is(err, ErrMessageTimedOut) || relay.sentCount() != 1 {
-		t.Fatalf("text: sends=%d err=%v", relay.sentCount(), err)
+	text := &waE2E.Message{Conversation: proto.String("post")}
+	for i, message := range []*waE2E.Message{text, cli.BuildEdit(channel, "POST", text)} {
+		if _, err := cli.SendMessage(t.Context(), channel, message, extra); !errors.Is(err, ErrMessageTimedOut) || relay.sentCount() != i+1 {
+			t.Fatalf("text %d: sends=%d err=%v", i, relay.sentCount(), err)
+		}
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	waBinary "github.com/polymorfa/hypermeow/binary"
+	"github.com/polymorfa/hypermeow/store"
 	"github.com/polymorfa/hypermeow/types"
 )
 
@@ -242,5 +243,24 @@ func TestUpdateGroupParticipantsWithCommunityPropagatesMetadataError(t *testing.
 	}
 	if len(fake.groupCalls) != 0 || len(fake.communityCalls) != 0 {
 		t.Fatalf("participant update must not be sent without metadata: group=%#v community=%#v", fake.groupCalls, fake.communityCalls)
+	}
+}
+
+func TestUpdateGroupParticipantsWithCommunityRejectsAnotherGroupsInfo(t *testing.T) {
+	cli := NewClient(&store.Device{LIDs: store.NoopDevice.LIDs, Contacts: store.NoopDevice.Contacts}, nil)
+	sent := installIQResponder(t, cli, func(node *waBinary.Node) *waBinary.Node {
+		return &waBinary.Node{
+			Tag:     "iq",
+			Attrs:   waBinary.Attrs{"id": node.Attrs["id"], "type": "result"},
+			Content: []waBinary.Node{{Tag: "group", Attrs: waBinary.Attrs{"id": "2"}}},
+		}
+	})
+	group := types.NewJID("1", types.GroupServer)
+	member := types.NewJID("123", types.DefaultUserServer)
+	if _, err := cli.UpdateGroupParticipantsWithCommunity(t.Context(), group, []types.JID{member}, ParticipantChangeAdd); err == nil {
+		t.Fatal("accepted the metadata of another group")
+	}
+	if iqs := sent.iqs(); len(iqs) != 1 {
+		t.Fatalf("sent %d IQs, want only the group info query", len(iqs))
 	}
 }

@@ -205,13 +205,17 @@ func wrapMessageSendError(err error, phase *sendMessagePhase) error {
 		if errors.As(err, &deliveryErr) {
 			return err
 		}
+		if phase.messageSentToRelay && !phase.messageFrameWriteSucceeded {
+			// The relay call itself failed, so there is no ack to trust.
+			return &MessageDeliveryUnknownError{cause: err}
+		}
 		if errors.Is(err, ErrServerReturnedError) {
 			if phase.messageRetryAfterUnconfirmedWrite {
 				return &MessageDeliveryUnknownError{cause: err}
 			}
 			return err
 		}
-		if !phase.messageSentToRelay && !phase.messageFrameWriteSucceeded && (errors.Is(err, waSocket.ErrFrameTooLarge) || errors.Is(err, waSocket.ErrSocketClosed)) {
+		if !phase.messageFrameWriteSucceeded && (errors.Is(err, waSocket.ErrFrameTooLarge) || errors.Is(err, waSocket.ErrSocketClosed)) {
 			return &MessageNotSentError{cause: err}
 		}
 		return &MessageDeliveryUnknownError{cause: err}
@@ -334,12 +338,9 @@ func (cli *Client) sendMessage(ctx context.Context, to types.JID, message *waE2E
 		err = ErrRecipientADJID
 		return
 	}
-	extraNodes := req.AdditionalNodes
-	if req.Peer || to.Server == types.NewsletterServer {
-		// These paths don't send additional nodes.
-		extraNodes = nil
-	}
-	if isUnsupportedButtonsMessage(message, extraNodes) {
+	// Peer and channel messages are sent without additional nodes.
+	carriesNodes := !req.Peer && to.Server != types.NewsletterServer
+	if isUnsupportedButtonsMessage(message, req.AdditionalNodes) || (!carriesNodes && containsButtonsMessage(message)) {
 		err = ErrButtonsMessageUnsupported
 		return
 	}
@@ -1185,7 +1186,23 @@ func isUnsupportedButtonsMessage(msg *waE2E.Message, additionalNodes *[]waBinary
 	if unwrapBusinessMessage(msg).GetButtonsMessage() != nil {
 		return true
 	}
-	return buttonsNeedCallerBizNode(msg) && (additionalNodes == nil || !hasBizNode(*additionalNodes))
+	return events.UnwrapMessage(msg).GetButtonsMessage() != nil &&
+		(additionalNodes == nil || !hasBizNode(*additionalNodes))
+}
+
+// containsButtonsMessage reports whether a message carries a buttonsMessage in any wrapper,
+// including as the new content of an edit.
+func containsButtonsMessage(msg *waE2E.Message) bool {
+	for {
+		msg = events.UnwrapMessage(msg)
+		if edited := msg.GetProtocolMessage().GetEditedMessage(); edited != nil {
+			msg = edited
+		} else if status := msg.GetGroupStatusMessage().GetMessage(); status != nil {
+			msg = status
+		} else {
+			return msg.GetButtonsMessage() != nil
+		}
+	}
 }
 
 // buttonsNeedCallerBizNode reports whether a message carries a buttonsMessage in a wrapper such as

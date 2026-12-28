@@ -74,6 +74,11 @@ func TestWrapMessageSendErrorTracksTransmissionPhase(t *testing.T) {
 		t.Fatalf("definitive server rejection was changed: %v", definitiveRejection)
 	}
 
+	definitiveRejectionPhase.messageSentToRelay = true
+	if got := wrapMessageSendError(ErrServerReturnedError, definitiveRejectionPhase); got != ErrServerReturnedError {
+		t.Fatalf("error ack received through a relay was changed: %v", got)
+	}
+
 	retriedPhase := &sendMessagePhase{
 		messageTransmissionAttempted: true,
 		messageFrameWriteSucceeded:   true,
@@ -158,7 +163,7 @@ func TestShadowRelayDeliveryStatus(t *testing.T) {
 		t.Fatalf("accepted by the relay without an ack: sends=%d err=%v", relay.sentCount(), err)
 	}
 
-	for _, relayErr := range []error{errors.New("relay failed"), waSocket.ErrSocketClosed, waSocket.ErrFrameTooLarge} {
+	for _, relayErr := range []error{errors.New("relay failed"), waSocket.ErrSocketClosed, waSocket.ErrFrameTooLarge, ErrServerReturnedError} {
 		err = send(t.Context(), &fakeShadowRelay{sendErr: relayErr})
 		if !errors.Is(err, relayErr) || !errors.Is(err, ErrMessageDeliveryUnknown) || errors.Is(err, ErrMessageNotSent) {
 			t.Fatalf("relay failure %q: %v", relayErr, err)

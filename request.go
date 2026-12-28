@@ -61,16 +61,9 @@ func (cli *Client) waitResponse(reqID string) chan *waBinary.Node {
 	return ch
 }
 
+// cancelResponse stops waiting for a response. A dispatcher may already hold ch after removing it
+// from the map, so the buffered channel is left open for that late response.
 func (cli *Client) cancelResponse(reqID string, ch chan *waBinary.Node) {
-	cli.responseWaitersLock.Lock()
-	close(ch)
-	delete(cli.responseWaiters, reqID)
-	cli.responseWaitersLock.Unlock()
-}
-
-// A response dispatcher may already hold ch after removing it from the map.
-// Leave the buffered channel open for that late ACK.
-func (cli *Client) dropRetryWaiter(reqID string, ch chan *waBinary.Node) {
 	cli.responseWaitersLock.Lock()
 	if cli.responseWaiters[reqID] == ch {
 		delete(cli.responseWaiters, reqID)
@@ -244,7 +237,7 @@ func (cli *Client) sendRetriedFrame(ctx context.Context, reqType, id string, dat
 	respChan := cli.waitResponse(id)
 	err := send(ctx, data)
 	if err != nil {
-		cli.dropRetryWaiter(id, respChan)
+		cli.cancelResponse(id, respChan)
 		return nil, err
 	}
 	var resp *waBinary.Node
@@ -255,10 +248,10 @@ func (cli *Client) sendRetriedFrame(ctx context.Context, reqType, id string, dat
 	select {
 	case resp = <-respChan:
 	case <-ctx.Done():
-		cli.dropRetryWaiter(id, respChan)
+		cli.cancelResponse(id, respChan)
 		return nil, ctx.Err()
 	case <-timeoutChan:
-		cli.dropRetryWaiter(id, respChan)
+		cli.cancelResponse(id, respChan)
 		// FIXME this error isn't technically correct (but works for now - the timeout param is only used from sendIQ)
 		return nil, ErrIQTimedOut
 	}

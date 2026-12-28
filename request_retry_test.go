@@ -14,7 +14,9 @@ import (
 	"time"
 
 	waBinary "github.com/polymorfa/hypermeow/binary"
+	"github.com/polymorfa/hypermeow/proto/waE2E"
 	"github.com/polymorfa/hypermeow/store"
+	"github.com/polymorfa/hypermeow/types"
 )
 
 func TestMessageRetryWaitSharesCallerDeadline(t *testing.T) {
@@ -106,4 +108,49 @@ func TestMessageRetryDeadlineWhileConnecting(t *testing.T) {
 		t.Error("retry waited for the connection lock past its deadline")
 	}
 	client.socketLock.Unlock()
+}
+
+// The dispatcher takes the waiter out of the map before delivering, so a send can give up in between.
+func TestLateAckAfterSendGivesUp(t *testing.T) {
+	channel := types.NewJID("120363000000001", types.NewsletterServer)
+	for name, want := range map[string]error{"timeout": ErrMessageTimedOut, "cancellation": context.Canceled} {
+		t.Run(name, func(t *testing.T) {
+			client := NewClient(&store.Device{ID: &types.JID{User: "123", Server: types.DefaultUserServer}}, nil)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			extra := SendRequestExtra{ID: "late", Timeout: -1}
+			if name == "timeout" {
+				extra.Timeout = 5 * time.Millisecond
+			}
+			var taken chan<- *waBinary.Node
+			other := make(chan *waBinary.Node, 1)
+			client.testSendHook = func([]byte) error {
+				client.responseWaitersLock.Lock()
+				taken = client.responseWaiters["late"]
+				client.responseWaiters["late"] = other
+				client.responseWaitersLock.Unlock()
+				if name == "cancellation" {
+					cancel()
+				}
+				return nil
+			}
+			if _, err := client.SendMessageWithDeliveryStatus(ctx, channel, &waE2E.Message{Conversation: new("post")}, extra); !errors.Is(err, want) || taken == nil {
+				t.Fatalf("got %v, want %v", err, want)
+			}
+			taken <- &waBinary.Node{Tag: "ack"}
+			if !client.receiveResponse(t.Context(), &waBinary.Node{Tag: "ack", Attrs: waBinary.Attrs{"id": "late"}}) || len(other) != 1 {
+				t.Fatal("giving up removed another wait for the same ID")
+			}
+		})
+	}
+}
+
+func TestLateIQResponseAfterCancel(t *testing.T) {
+	client := NewClient(&store.Device{}, nil)
+	waiter := client.waitResponse("iq")
+	client.cancelResponse("iq", waiter)
+	waiter <- &waBinary.Node{Tag: "iq"}
+	if client.receiveResponse(t.Context(), &waBinary.Node{Tag: "iq", Attrs: waBinary.Attrs{"id": "iq"}}) {
+		t.Fatal("the canceled wait is still registered")
+	}
 }

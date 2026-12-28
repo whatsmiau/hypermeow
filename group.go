@@ -958,7 +958,11 @@ func (cli *Client) getCachedGroupData(ctx context.Context, jid types.JID) (*grou
 	if err != nil {
 		return nil, err
 	}
-	return cli.groupCache[jid].clone(), nil
+	cached, ok := cli.groupCache[jid]
+	if !ok {
+		return nil, fmt.Errorf("group info response was not for the requested group %s", jid)
+	}
+	return cached.clone(), nil
 }
 
 // clone must be called while holding groupCacheLock. Callers use the result
