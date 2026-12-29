@@ -1,6 +1,7 @@
 package whatsmeow
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -189,5 +190,48 @@ func TestShadowRelayDeliveryStatus(t *testing.T) {
 	err = send(canceled, relay)
 	if relay.sentCount() != 0 || !errors.Is(err, context.Canceled) || !errors.Is(err, ErrMessageNotSent) {
 		t.Fatalf("canceled before the relay: sends=%d err=%v", relay.sentCount(), err)
+	}
+}
+
+func TestSendMessageRefusedByPermissionsStoresNothing(t *testing.T) {
+	ctx := t.Context()
+	device := newSQLiteTestDevice(t)
+	group := types.NewJID("120363000000001", types.GroupServer)
+	own := device.ID.ToNonAD()
+	secret := bytes.Repeat([]byte{7}, 32)
+	send := func(id types.MessageID, admins ...types.JID) (*Client, error) {
+		cli := NewClient(device, nil)
+		cli.UseRetryMessageStore = true
+		cli.groupCache = map[types.JID]*groupMetaCache{group: {ReadOnly: true, Members: []types.JID{own}, Admins: admins}}
+		_, err := cli.SendMessageWithDeliveryStatus(ctx, group, &waE2E.Message{
+			Conversation:       new("hi"),
+			MessageContextInfo: &waE2E.MessageContextInfo{MessageSecret: secret},
+		}, SendRequestExtra{ID: id, CheckPermissions: true})
+		return cli, err
+	}
+	stored := func(cli *Client, id types.MessageID) [3]bool {
+		recent := cli.getRecentMessage(group, id)
+		_, payload, _ := device.EventBuffer.GetOutgoingEvent(ctx, group, types.EmptyJID, id)
+		gotSecret, _, err := device.MsgSecrets.GetMessageSecret(ctx, group, own, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return [3]bool{!recent.IsEmpty(), len(payload) > 0, gotSecret != nil}
+	}
+
+	cli, err := send("REFUSED")
+	if !errors.Is(err, ErrNoPermissionInGroup) || !errors.Is(err, ErrMessageNotSent) {
+		t.Fatalf("refusal: %v", err)
+	}
+	if got := stored(cli, "REFUSED"); got != [3]bool{} {
+		t.Fatalf("refused message left in cache, retry store, secrets = %v", got)
+	}
+	// An admin passes the check and is stored; without a connection, the send stops later.
+	cli, err = send("ALLOWED", own)
+	if errors.Is(err, ErrNoPermissionInGroup) {
+		t.Fatalf("admin refused: %v", err)
+	}
+	if got := stored(cli, "ALLOWED"); got != [3]bool{true, true, true} {
+		t.Fatalf("allowed message in cache, retry store, secrets = %v", got)
 	}
 }

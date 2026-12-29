@@ -292,10 +292,6 @@ func (cli *Client) RevokeGroupStatus(ctx context.Context, groupJID types.JID, id
 	return cli.SendMessage(ctx, groupJID, BuildGroupStatusRevoke(groupJID, id), extra...)
 }
 
-func isGroupStatusMessage(msg *waE2E.Message) bool {
-	return msg.GetGroupStatusMessageV2().GetMessage() != nil || msg.GetGroupStatusMessage().GetMessage() != nil
-}
-
 // withGroupStatusMeta marks the children of a message stanza as a group status update. A stanza
 // carries a single <meta>, so all existing ones are merged into the first: later nodes win over
 // earlier ones, and the group status flags win over all. Nodes passed in by the caller are left

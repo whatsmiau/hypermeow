@@ -12,11 +12,14 @@ import (
 	"errors"
 	"testing"
 
+	"google.golang.org/protobuf/proto"
+
 	waBinary "github.com/polymorfa/hypermeow/binary"
 	"github.com/polymorfa/hypermeow/proto/waE2E"
 	"github.com/polymorfa/hypermeow/proto/waStatusAttributions"
 	"github.com/polymorfa/hypermeow/store"
 	"github.com/polymorfa/hypermeow/types"
+	"github.com/polymorfa/hypermeow/types/events"
 )
 
 var testStatusGroup = types.NewJID("120363000000000001", types.GroupServer)
@@ -659,8 +662,8 @@ func TestBuildGroupStatusRevoke(t *testing.T) {
 	if key.GetRemoteJID() != testStatusGroup.String() || !key.GetFromMe() || key.GetID() != "3EB0STATUSID" || key.GetParticipant() != "" {
 		t.Fatalf("revoke key = %v", key)
 	}
-	if !isGroupStatusMessage(msg) {
-		t.Fatal("isGroupStatusMessage = false")
+	if !events.IsGroupStatusMessage(msg) {
+		t.Fatal("IsGroupStatusMessage = false")
 	}
 	if got := getEditAttribute(msg); got != types.EditAttributeSenderRevoke {
 		t.Fatalf("edit attribute = %q, want %q", got, types.EditAttributeSenderRevoke)
@@ -734,6 +737,58 @@ func TestCheckGroupStatusPermission(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			if err := checkGroupStatusPermission(tc.info, ownPN, ownLID); !errors.Is(err, tc.want) || (tc.want == nil && err != nil) {
 				t.Fatalf("error = %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestWrappedGroupStatusKeepsMarkers(t *testing.T) {
+	status, err := BuildGroupStatusMessage(&waE2E.Message{Conversation: new("hi")}, types.EmptyJID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revoke := BuildGroupStatusRevoke(testStatusGroup, "3EB0STATUSID")
+	ephemeral := func(msg *waE2E.Message) *waE2E.Message { return &waE2E.Message{EphemeralMessage: futureProof(msg)} }
+	legacy := &waE2E.Message{GroupStatusMessage: revoke.GroupStatusMessageV2}
+	plainRevoke := revoke.GroupStatusMessageV2.Message
+	tests := []struct {
+		name string
+		msg  *waE2E.Message
+		meta int
+		edit types.EditAttribute
+	}{
+		{"status", ephemeral(status), 1, types.EditAttributeEmpty},
+		{"revoke", ephemeral(revoke), 1, types.EditAttributeSenderRevoke},
+		{"legacy revoke", ephemeral(legacy), 1, types.EditAttributeSenderRevoke},
+		{"ordinary text", ephemeral(&waE2E.Message{Conversation: new("hi")}), 0, types.EditAttributeEmpty},
+		{"ordinary revoke", ephemeral(plainRevoke), 0, types.EditAttributeSenderRevoke},
+		{"reply to a status", &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+			Text: new("hi"), ContextInfo: &waE2E.ContextInfo{QuotedMessage: status},
+		}}, 0, types.EditAttributeEmpty},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			before := proto.Clone(tt.msg)
+			if got := getEditAttribute(tt.msg); got != tt.edit {
+				t.Errorf("edit attribute = %q, want %q", got, tt.edit)
+			}
+			callerMeta := &waBinary.Node{Tag: "meta", Attrs: waBinary.Attrs{"thread_msg_id": "ABC"}}
+			enc := waBinary.Node{Tag: "enc"}
+			for name, content := range map[string][]waBinary.Node{
+				"send":  (&Client{}).getMessageContent(enc, tt.msg, waBinary.Attrs{}, false, nodeExtraParams{}),
+				"retry": (&Client{}).getRetryMessageContent(enc, &RecentMessage{wa: tt.msg}, waBinary.Attrs{}, false),
+			} {
+				count, attrs := countMetaNodes(content)
+				if count != tt.meta || (count == 1 && (attrs[groupStatusMetaFlag] != "true" || attrs[groupStatusMetaOrigin] != groupStatusOrigin)) {
+					t.Errorf("%s: got %d meta nodes with %v, want %d", name, count, attrs, tt.meta)
+				}
+			}
+			count, attrs := countMetaNodes((&Client{}).getMessageContent(enc, tt.msg, waBinary.Attrs{}, false, nodeExtraParams{metaNode: callerMeta}))
+			if count != 1 || attrs["thread_msg_id"] != "ABC" || (attrs[groupStatusMetaFlag] == "true") != (tt.meta == 1) {
+				t.Errorf("with caller meta: got %d meta nodes with %v", count, attrs)
+			}
+			if !proto.Equal(before, tt.msg) {
+				t.Error("the caller's message was modified")
 			}
 		})
 	}

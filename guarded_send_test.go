@@ -334,3 +334,89 @@ func TestSendMessageGuardedRevalidatesResolvedRecipient(t *testing.T) {
 		t.Fatal("admission must not run for an ineligible resolved recipient")
 	}
 }
+
+// sentMessages counts the message nodes given to the relay, leaving out IQs such as privacy tokens.
+func sentMessages(t *testing.T, relay *fakeShadowRelay) (count int) {
+	t.Helper()
+	relay.mu.Lock()
+	defer relay.mu.Unlock()
+	for _, payload := range relay.sentNodes {
+		unpacked, err := waBinary.Unpack(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		node, err := waBinary.Unmarshal(unpacked)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if node.Tag == "message" {
+			count++
+		}
+	}
+	return count
+}
+
+// The integrator chooses the write context, so the delivery status must not depend on it.
+func TestGuardedSendDeliveryStatus(t *testing.T) {
+	to := types.NewJID("100000000000001", types.HiddenUserServer)
+	send := func(relay *fakeShadowRelay, admit func(ctx context.Context, write func(context.Context) error) error) error {
+		cli := NewShadowClient(newSQLiteTestDevice(t), relay, nil)
+		cli.Store.LID = types.JID{User: "456", Device: 1, Server: types.HiddenUserServer}
+		// Lets the guard accept a client without a socket; the relay still gets the node.
+		cli.testSendHook = func([]byte) error { return nil }
+		hooks := &GuardedSendHooks{
+			Admit: func(ctx context.Context, _ types.MessageID, write func(context.Context) error) error {
+				return admit(ctx, write)
+			},
+			Entered: func() {},
+		}
+		_, err := cli.SendMessageWithDeliveryStatus(t.Context(), to, &waE2E.Message{Conversation: proto.String("hi")},
+			SendRequestExtra{ID: "guarded-1", GuardedSend: hooks, Timeout: 5 * time.Millisecond})
+		return err
+	}
+	for name, writeCtx := range map[string]func(context.Context) context.Context{
+		"admission context": func(ctx context.Context) context.Context { return ctx },
+		"unrelated context": func(context.Context) context.Context { return context.Background() },
+	} {
+		relay := &fakeShadowRelay{}
+		err := send(relay, func(ctx context.Context, write func(context.Context) error) error { return write(writeCtx(ctx)) })
+		if sentMessages(t, relay) != 1 || !errors.Is(err, ErrMessageTimedOut) || !errors.Is(err, ErrGuardedSendUncertain) ||
+			!errors.Is(err, ErrMessageDeliveryUnknown) || errors.Is(err, ErrMessageNotSent) {
+			t.Errorf("%s: sends=%d err=%v", name, sentMessages(t, relay), err)
+		}
+	}
+	// Authority revoked after the handoff started: nothing is written, but the guard still can't tell.
+	relay := &fakeShadowRelay{}
+	err := send(relay, func(_ context.Context, write func(context.Context) error) error {
+		revoked, cancel := context.WithCancel(context.Background())
+		cancel()
+		return write(revoked)
+	})
+	if sentMessages(t, relay) != 0 || !errors.Is(err, context.Canceled) || !errors.Is(err, ErrMessageDeliveryUnknown) || errors.Is(err, ErrMessageNotSent) {
+		t.Errorf("revoked: sends=%d err=%v", sentMessages(t, relay), err)
+	}
+	relay = &fakeShadowRelay{}
+	err = send(relay, func(context.Context, func(context.Context) error) error { return errors.New("authority lost") })
+	if sentMessages(t, relay) != 0 || !errors.Is(err, ErrGuardedSendRefused) || !errors.Is(err, ErrMessageNotSent) || errors.Is(err, ErrMessageDeliveryUnknown) {
+		t.Errorf("refused: sends=%d err=%v", sentMessages(t, relay), err)
+	}
+}
+
+func TestGuardedSendTracksPhaseThroughAnyContext(t *testing.T) {
+	cli := newTestShadow(t, &fakeShadowRelay{})
+	cli.testSendHook = func([]byte) error { return nil }
+	phase := &sendMessagePhase{}
+	hooks := &GuardedSendHooks{
+		Admit: func(_ context.Context, _ types.MessageID, write func(context.Context) error) error {
+			return write(context.Background())
+		},
+		Entered: func() {},
+	}
+	ctx := context.WithValue(t.Context(), sendMessagePhaseContextKey{}, phase)
+	if _, err := cli.sendGuardedMessageNode(ctx, guardedTestNode, "guarded-1", hooks); err != nil {
+		t.Fatal(err)
+	}
+	if !phase.messageTransmissionAttempted || !phase.messageFrameWriteSucceeded {
+		t.Fatalf("phase after the write = %+v", *phase)
+	}
+}

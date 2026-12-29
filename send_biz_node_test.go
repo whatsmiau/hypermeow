@@ -379,15 +379,14 @@ func TestChannelRefusesButtonsWithCallerBizNode(t *testing.T) {
 	}
 }
 
-// Only the in-memory cache keeps the caller's biz node. Buttons that need it must not be retried
-// from the retry store or GetMessageForRetry, while lists still are.
-func TestRetryRefusesButtonsWithoutCallerBizNode(t *testing.T) {
+func newSQLiteTestDevice(t *testing.T) *store.Device {
+	t.Helper()
 	ctx := t.Context()
 	container, err := sqlstore.New(ctx, "sqlite3", "file:"+filepath.Join(t.TempDir(), "retry.db")+"?_foreign_keys=on", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer container.Close()
+	t.Cleanup(func() { _ = container.Close() })
 	device := container.NewDevice()
 	device.ID = &types.JID{User: "123", Device: 1, Server: types.DefaultUserServer}
 	device.Account = &waAdv.ADVSignedDeviceIdentity{
@@ -396,6 +395,14 @@ func TestRetryRefusesButtonsWithoutCallerBizNode(t *testing.T) {
 	if err = device.Save(ctx); err != nil {
 		t.Fatal(err)
 	}
+	return device
+}
+
+// Only the in-memory cache keeps the caller's biz node. Buttons that need it must not be retried
+// from the retry store or GetMessageForRetry, while lists still are.
+func TestRetryRefusesButtonsWithoutCallerBizNode(t *testing.T) {
+	ctx := t.Context()
+	device := newSQLiteTestDevice(t)
 	chat := types.NewJID("5511999999999", types.DefaultUserServer)
 	newClient := func(useStore bool) *Client {
 		cli := NewClient(device, nil)
@@ -412,10 +419,10 @@ func TestRetryRefusesButtonsWithoutCallerBizNode(t *testing.T) {
 
 	original := newClient(true)
 	biz := []waBinary.Node{nativeFlowBiz}
-	if err = original.addRecentMessageWithBiz(ctx, chat, "BUTTONS", docWithCaption(testButtons()), nil, callerBizNodes(&biz)); err != nil {
+	if err := original.addRecentMessageWithBiz(ctx, chat, "BUTTONS", docWithCaption(testButtons()), nil, callerBizNodes(&biz)); err != nil {
 		t.Fatal(err)
 	}
-	if err = original.addRecentMessage(ctx, chat, "LIST", docWithCaption(testList()), nil); err != nil {
+	if err := original.addRecentMessage(ctx, chat, "LIST", docWithCaption(testList()), nil); err != nil {
 		t.Fatal(err)
 	}
 	// These retries are allowed, so they go on until they need the missing socket.

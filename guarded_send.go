@@ -102,6 +102,10 @@ func (cli *Client) sendGuardedMessageNode(ctx context.Context, node waBinary.Nod
 			}
 		}()
 		hooks.Entered()
+		// sendCtx may not derive from ctx, but the send phase is tracked through it.
+		if phase, ok := ctx.Value(sendMessagePhaseContextKey{}).(*sendMessagePhase); ok {
+			sendCtx = context.WithValue(sendCtx, sendMessagePhaseContextKey{}, phase)
+		}
 		data, writeErr = cli.sendNodeAndGetData(sendCtx, node)
 		mu.Lock()
 		state = guardedWriteDone

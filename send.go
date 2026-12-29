@@ -201,8 +201,9 @@ func wrapMessageSendError(err error, phase *sendMessagePhase) error {
 	if err == nil || phase == nil {
 		return err
 	}
-	if phase.messageSentToRelay && !phase.messageFrameWriteSucceeded {
-		// The relay call itself failed: whatever error it returned, the message may have been sent.
+	relayFailed := phase.messageSentToRelay && !phase.messageFrameWriteSucceeded
+	if relayFailed || errors.Is(err, ErrGuardedSendUncertain) {
+		// The message may have been sent, whatever error the relay or the guarded handoff returned.
 		if errors.Is(err, ErrMessageNotSent) {
 			err = errors.New(err.Error())
 		}
@@ -526,6 +527,11 @@ func (cli *Client) sendMessage(ctx context.Context, to types.JID, message *waE2E
 	resp.DebugTimings.Queue = time.Since(start)
 	defer cli.messageSendLock.Unlock()
 
+	// Checked before storing anything, so that a refused message is never available for retries.
+	if req.CheckPermissions && !cachedData.CanSend(ownID, message) {
+		return resp, ErrNoPermissionInGroup
+	}
+
 	// Peer message retries aren't implemented yet. Guarded sends are never cached for retry.
 	if !req.Peer && req.GuardedSend == nil {
 		err = cli.addRecentMessageWithBiz(ctx, to, req.ID, message, nil, callerBizNodes(req.AdditionalNodes))
@@ -544,10 +550,6 @@ func (cli *Client) sendMessage(ctx context.Context, to types.JID, message *waE2E
 		} else {
 			cli.Log.Debugf("Stored message secret key for outgoing message %s", req.ID)
 		}
-	}
-
-	if req.CheckPermissions && !cachedData.CanSend(ownID, message) {
-		return resp, ErrNoPermissionInGroup
 	}
 
 	// Revalidate after LID resolution: a guarded send may reach only sendDM, where admission
@@ -1279,16 +1281,12 @@ func getButtonAttributes(msg *waE2E.Message) waBinary.Attrs {
 const RemoveReactionText = ""
 
 func getEditAttribute(msg *waE2E.Message) types.EditAttribute {
-	if events.UnwrapMessage(msg).GetSecretEncryptedMessage().GetSecretEncType() == waE2E.SecretEncryptedMessage_EVENT_EDIT {
-		return types.EditAttributeMessageEdit
-	}
+	msg = events.UnwrapMessage(msg)
 	switch {
-	case msg.GetGroupStatusMessageV2().GetMessage() != nil:
-		return getEditAttribute(msg.GroupStatusMessageV2.Message)
+	case msg.GetSecretEncryptedMessage().GetSecretEncType() == waE2E.SecretEncryptedMessage_EVENT_EDIT:
+		return types.EditAttributeMessageEdit
 	case msg.GetGroupStatusMessage().GetMessage() != nil:
 		return getEditAttribute(msg.GroupStatusMessage.Message)
-	case msg.EditedMessage != nil && msg.EditedMessage.Message != nil:
-		return getEditAttribute(msg.EditedMessage.Message)
 	case msg.ProtocolMessage != nil && msg.ProtocolMessage.GetKey() != nil:
 		switch msg.ProtocolMessage.GetType() {
 		case waE2E.ProtocolMessage_REVOKE:
@@ -1471,7 +1469,7 @@ func (cli *Client) getMessageContent(
 	if extraParams.additionalNodes != nil {
 		content = append(content, *extraParams.additionalNodes...)
 	}
-	if isGroupStatusMessage(message) {
+	if events.IsGroupStatusMessage(message) {
 		// Done here rather than by the caller so that retries, which rebuild the
 		// node from the stored message, keep the group status markers too.
 		content = withGroupStatusMeta(content)

@@ -461,6 +461,14 @@ func unwrapAssociatedChild(child *waE2E.Message, wrapperCtx *waE2E.MessageContex
 	return child
 }
 
+// IsGroupStatusMessage reports whether a message is a group status update, in any wrapper.
+func IsGroupStatusMessage(rawMessage *waE2E.Message) bool {
+	evt := &Message{RawMessage: rawMessage}
+	evt.Info.Chat.Server = types.GroupServer
+	inner := unwrapRawMessage(evt)
+	return evt.Info.IsGroupStatus || inner.GetGroupStatusMessage().GetMessage() != nil
+}
+
 func unwrapRawMessage(evt *Message) *waE2E.Message {
 	evt.Message = evt.RawMessage
 	for evt.Message != nil {
