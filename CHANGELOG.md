@@ -28,6 +28,7 @@ All notable HyperMeow changes are documented here. HyperMeow uses commit pseudo-
 
 - Decrypt options added to an existing poll with the `Poll Add Option` key instead of the poll edit key.
 - Stop reading a media upload response after 64 KiB. `Upload`, `UploadReader` and the newsletter uploads return an error for a larger response instead of decoding a body of any size.
+- Report WhatsApp Web version `2.3000.1059353698`.
 - Keep provider response text out of displayed guest registration errors while retaining explicit diagnostics.
 
 - Bound guest Signal identities, sessions and sender keys before retaining peer data.
