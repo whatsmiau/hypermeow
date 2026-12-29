@@ -61,10 +61,13 @@ func (cli *Client) waitResponse(reqID string) chan *waBinary.Node {
 	return ch
 }
 
+// cancelResponse stops waiting for a response. A dispatcher may already hold ch after removing it
+// from the map, so the buffered channel is left open for that late response.
 func (cli *Client) cancelResponse(reqID string, ch chan *waBinary.Node) {
 	cli.responseWaitersLock.Lock()
-	close(ch)
-	delete(cli.responseWaiters, reqID)
+	if cli.responseWaiters[reqID] == ch {
+		delete(cli.responseWaiters, reqID)
+	}
 	cli.responseWaitersLock.Unlock()
 }
 
@@ -196,20 +199,43 @@ func (cli *Client) retryFrame(
 	}
 
 	cli.Log.Debugf("%s (%s) was interrupted by websocket disconnection (%s), waiting for reconnect to retry...", id, reqType, origResp)
-	if !cli.WaitForConnection(5 * time.Second) {
+	retryTimeout := cli.MessageRetryTimeout
+	if override := cli.messageRetryOverride.Load(); override != nil {
+		retryTimeout = *override
+	}
+	if reqType == "message send" && retryTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, retryTimeout)
+		defer cancel()
+		if !cli.waitForConnection(ctx) {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, &DisconnectedError{Action: reqType, Node: origResp}
+		}
+	} else if !cli.WaitForConnection(5 * time.Second) {
 		cli.Log.Debugf("Websocket didn't reconnect within 5 seconds of failed %s (%s)", reqType, id)
 		return nil, &DisconnectedError{Action: reqType, Node: origResp}
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
-	cli.socketLock.RLock()
+	if err := cli.rLockSocket(ctx); err != nil {
+		return nil, err
+	}
 	sock := cli.socket
 	cli.socketLock.RUnlock()
 	if sock == nil {
 		return nil, ErrNotConnected
 	}
 
+	return cli.sendRetriedFrame(ctx, reqType, id, data, sock.SendFrame, timeout)
+}
+
+func (cli *Client) sendRetriedFrame(ctx context.Context, reqType, id string, data []byte, send func(context.Context, []byte) error, timeout time.Duration) (*waBinary.Node, error) {
 	respChan := cli.waitResponse(id)
-	err := sock.SendFrame(ctx, data)
+	err := send(ctx, data)
 	if err != nil {
 		cli.cancelResponse(id, respChan)
 		return nil, err
@@ -222,8 +248,10 @@ func (cli *Client) retryFrame(
 	select {
 	case resp = <-respChan:
 	case <-ctx.Done():
+		cli.cancelResponse(id, respChan)
 		return nil, ctx.Err()
 	case <-timeoutChan:
+		cli.cancelResponse(id, respChan)
 		// FIXME this error isn't technically correct (but works for now - the timeout param is only used from sendIQ)
 		return nil, ErrIQTimedOut
 	}

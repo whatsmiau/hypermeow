@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 
 	"github.com/coder/websocket"
+
+	"github.com/polymorfa/hypermeow/internal/ctxlock"
 )
 
 type NoiseSocket struct {
@@ -92,10 +94,17 @@ func (ns *NoiseSocket) Stop(disconnect, allowOnDisconnect bool) {
 }
 
 func (ns *NoiseSocket) SendFrame(ctx context.Context, plaintext []byte) error {
-	ns.writeLock.Lock()
+	_, err := ns.SendFrameWithWriteStatus(ctx, plaintext)
+	return err
+}
+
+func (ns *NoiseSocket) SendFrameWithWriteStatus(ctx context.Context, plaintext []byte) (bool, error) {
+	if err := ctxlock.Acquire(ctx, ns.writeLock.TryLock, ns.writeLock.Lock, ns.writeLock.Unlock); err != nil {
+		return false, err
+	}
 	defer ns.writeLock.Unlock()
-	if ctx.Err() != nil {
-		return ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
 	// Don't reuse plaintext slice for storage as it may be needed for retries
 	ciphertext := ns.writeKey.Seal(nil, generateIV(ns.writeCounter), plaintext, nil)
@@ -106,9 +115,9 @@ func (ns *NoiseSocket) SendFrame(ctx context.Context, plaintext []byte) error {
 	}()
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
+		return true, ctx.Err()
 	case retErr := <-doneChan:
-		return retErr
+		return true, retErr
 	}
 }
 

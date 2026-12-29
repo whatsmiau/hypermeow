@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	whatsmeow "github.com/polymorfa/hypermeow"
 	"github.com/polymorfa/hypermeow/store"
 	"github.com/polymorfa/hypermeow/types"
 	"github.com/polymorfa/hypermeow/util/keys"
@@ -323,6 +324,11 @@ func (m *memoryStore) MigratePNToLID(context.Context, types.JID, types.JID) erro
 }
 
 // PreKeyStore
+
+// RegularPreKeyUploadCount keeps uploads after the initial one small enough to fit maxGuestPreKeys.
+func (m *memoryStore) RegularPreKeyUploadCount() int {
+	return whatsmeow.WantedPreKeyCount
+}
 
 func (m *memoryStore) GetOrGenPreKeys(_ context.Context, count uint32) ([]*keys.PreKey, error) {
 	m.mu.Lock()

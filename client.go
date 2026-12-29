@@ -31,6 +31,7 @@ import (
 
 	"github.com/polymorfa/hypermeow/appstate"
 	waBinary "github.com/polymorfa/hypermeow/binary"
+	"github.com/polymorfa/hypermeow/internal/ctxlock"
 	"github.com/polymorfa/hypermeow/proto/waE2E"
 	"github.com/polymorfa/hypermeow/proto/waWa6"
 	"github.com/polymorfa/hypermeow/proto/waWeb"
@@ -195,6 +196,13 @@ type Client struct {
 	appStateKeyRequests     map[string]time.Time
 	appStateKeyRequestsLock sync.RWMutex
 
+	// MessageRetryTimeout bounds reconnection, retransmission and ACK wait on
+	// the existing same-ID message retry. Set it before connecting the client.
+	// Zero preserves the default retry behavior. To change the timeout after
+	// connecting, use SetMessageRetryTimeout.
+	MessageRetryTimeout  time.Duration
+	messageRetryOverride atomic.Pointer[time.Duration]
+
 	messageSendLock sync.Mutex
 
 	tcTokenSenderTS            map[types.JID]time.Time
@@ -205,6 +213,7 @@ type Client struct {
 
 	privacySettingsCache atomic.Value
 
+	groupDescriptionLock sync.Mutex
 	groupCache           map[types.JID]*groupMetaCache
 	groupCacheLock       sync.Mutex
 	userDevicesCache     map[types.JID]deviceCache
@@ -318,6 +327,8 @@ type Client struct {
 	uniqueID  string
 	idCounter atomic.Uint64
 
+	lastKeepAliveID atomic.Pointer[string]
+
 	serverTimeOffset atomic.Int64
 
 	mediaHTTP     *http.Client
@@ -408,7 +419,9 @@ func (cli *Client) SetServerNoiseKeys(keys *ServerNoiseKeys) {
 type groupMetaCache struct {
 	AddressingMode             types.AddressingMode
 	CommunityAnnouncementGroup bool
+	CommunityParent            bool
 	ReadOnly                   bool
+	DisappearingTimer          uint32
 	Members                    []types.JID
 	Admins                     []types.JID
 }
@@ -635,6 +648,12 @@ func (cli *Client) SetPreLoginHTTPClient(h *http.Client) {
 	cli.preLoginHTTP = h
 }
 
+// SetMessageRetryTimeout changes the retry budget for future retries.
+// Zero restores the default retry behavior.
+func (cli *Client) SetMessageRetryTimeout(timeout time.Duration) {
+	cli.messageRetryOverride.Store(&timeout)
+}
+
 // SetMaxParallelRetryReceiptHandling sets how many retry receipts can be handled in parallel.
 // Defaults to unlimited. This should only be set before connecting, changing it afterwards can cause data races.
 func (cli *Client) SetMaxParallelRetryReceiptHandling(n int64) {
@@ -680,23 +699,44 @@ func (cli *Client) getUserAgent() string {
 	return cli.UserAgent
 }
 
+func (cli *Client) getMediaOrigin() string {
+	if cli.MessengerConfig != nil {
+		return cli.MessengerConfig.BaseURL
+	}
+	return socket.Origin
+}
+
 func (cli *Client) WaitForConnection(timeout time.Duration) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return cli.waitForConnection(ctx)
+}
+
+// rLockSocket read-locks socketLock, which connect holds while dialing.
+func (cli *Client) rLockSocket(ctx context.Context) error {
+	return ctxlock.Acquire(ctx, cli.socketLock.TryRLock, cli.socketLock.RLock, cli.socketLock.RUnlock)
+}
+
+func (cli *Client) waitForConnection(ctx context.Context) bool {
 	if cli == nil {
 		return false
 	}
-	timeoutChan := time.After(timeout)
-	cli.socketLock.RLock()
+	if cli.rLockSocket(ctx) != nil {
+		return false
+	}
 	for cli.socket == nil || !cli.socket.IsConnected() || !cli.IsLoggedIn() {
 		ch := cli.socketWait
 		cli.socketLock.RUnlock()
 		select {
 		case <-ch:
-		case <-timeoutChan:
+		case <-ctx.Done():
 			return false
 		case <-cli.expectedDisconnect.GetChan():
 			return false
 		}
-		cli.socketLock.RLock()
+		if cli.rLockSocket(ctx) != nil {
+			return false
+		}
 	}
 	cli.socketLock.RUnlock()
 	return true
@@ -984,14 +1024,12 @@ func (cli *Client) unlockedDisconnect() {
 func (cli *Client) Logout(ctx context.Context) error {
 	if cli == nil {
 		return ErrClientIsNil
-	} else if cli.MessengerConfig != nil {
-		return errors.New("can't logout with Messenger credentials")
 	}
 	ownID := cli.getOwnID()
 	if ownID.IsEmpty() {
 		return ErrNotLoggedIn
 	}
-	_, err := cli.sendIQ(ctx, infoQuery{
+	query := infoQuery{
 		Namespace: "md",
 		Type:      "set",
 		To:        types.ServerJID,
@@ -1002,7 +1040,23 @@ func (cli *Client) Logout(ctx context.Context) error {
 				"reason": "user_initiated",
 			},
 		}},
-	})
+	}
+	if cli.MessengerConfig != nil {
+		query = infoQuery{
+			Namespace: "fbid:devices",
+			Type:      "set",
+			To:        types.ServerJID,
+			Content: []waBinary.Node{{
+				Tag:   "remove",
+				Attrs: waBinary.Attrs{"id": int(ownID.Device)},
+				Content: []waBinary.Node{{
+					Tag:     "identity",
+					Content: cli.Store.IdentityKey.Pub[:],
+				}},
+			}},
+		}
+	}
+	_, err := cli.sendIQ(ctx, query)
 	if err != nil {
 		return fmt.Errorf("error sending logout request: %w", err)
 	}
@@ -1141,7 +1195,9 @@ func (cli *Client) handleDecodedNode(ctx context.Context, node *waBinary.Node, q
 			node = modified
 		}
 	}
-	cli.recvLog.Debugf("%s", node)
+	if !cli.isKeepAliveNode(node) {
+		cli.recvLog.Debugf("%s", node)
+	}
 	cli.handleOutOfBandNode(node)
 	// Signal-disabled handoff: parse and dispatch UndecryptedMessage
 	// synchronously from the recv goroutine, so the event interleaves
@@ -1223,6 +1279,7 @@ Loop:
 		case node := <-queue:
 			if connCtx.Err() != nil {
 				if node.Tag == "stream:error" {
+					cli.Log.Debugf("Handling stream:error node in handler queue loop after context cancellation")
 					cli.handleStreamError(evtCtx, node)
 				}
 				cli.Log.Debugf("Closing handler queue loop before node handling")
@@ -1312,7 +1369,16 @@ func (cli *Client) sendNodeAndGetData(ctx context.Context, node waBinary.Node) (
 				return nil, fmt.Errorf("failed to marshal node: %w", err)
 			}
 			cli.sendLog.Debugf("%s", &node)
-			return payload, cli.shadowRelay.SendNode(ctx, payload)
+			if node.Tag == "message" {
+				if err := ctx.Err(); err != nil {
+					return payload, err
+				}
+			}
+			markMessageSentToRelay(ctx, node.Tag)
+			if err = cli.shadowRelay.SendNode(ctx, payload); err == nil {
+				markMessageFrameWriteSucceeded(ctx, node.Tag)
+			}
+			return payload, err
 		}
 		if cli.testSendHook != nil {
 			payload, err := waBinary.Marshal(node)
@@ -1329,8 +1395,24 @@ func (cli *Client) sendNodeAndGetData(ctx context.Context, node waBinary.Node) (
 		return nil, fmt.Errorf("failed to marshal node: %w", err)
 	}
 
-	cli.sendLog.Debugf("%s", &node)
-	return payload, sock.SendFrame(ctx, payload)
+	if !cli.isKeepAliveNode(&node) {
+		cli.sendLog.Debugf("%s", &node)
+	}
+	if node.Tag == "message" {
+		if err := ctx.Err(); err != nil {
+			return payload, err
+		}
+		writeStarted, sendErr := sock.SendFrameWithWriteStatus(ctx, payload)
+		if writeStarted {
+			markMessageTransmissionAttempted(ctx, node.Tag)
+		}
+		if sendErr == nil {
+			markMessageFrameWriteSucceeded(ctx, node.Tag)
+		}
+		return payload, sendErr
+	}
+	err = sock.SendFrame(ctx, payload)
+	return payload, err
 }
 
 func (cli *Client) sendNode(ctx context.Context, node waBinary.Node) error {

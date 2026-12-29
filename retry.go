@@ -14,12 +14,14 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"slices"
 	"time"
 
 	"github.com/polymorfa/libsignal-protocol-go/ecc"
 	"github.com/polymorfa/libsignal-protocol-go/groups"
 	"github.com/polymorfa/libsignal-protocol-go/keys/prekey"
 	"github.com/polymorfa/libsignal-protocol-go/protocol"
+	"github.com/polymorfa/libsignal-protocol-go/signalerror"
 	"google.golang.org/protobuf/proto"
 
 	waBinary "github.com/polymorfa/hypermeow/binary"
@@ -43,11 +45,66 @@ type recentMessageKey struct {
 type RecentMessage struct {
 	wa *waE2E.Message
 	fb *waMsgApplication.MessageApplication
+	// bizNodes are the biz nodes the caller sent with the original message.
+	// Only kept in the in-memory cache: messages loaded from the retry store or
+	// GetMessageForRetry fall back to the generated biz node, or are not retried
+	// if they need the caller's (see buttonsNeedCallerBizNode).
+	// A pointer, so that RecentMessage stays comparable.
+	bizNodes *[]waBinary.Node
+	// meta is the caller's <meta>, kept in the in-memory cache and in the retry store.
+	meta *waBinary.Node
+}
+
+// recentMessageFormatWithMeta is a "wa" payload preceded by the length of the caller's <meta>
+// and the node itself. Messages without one are still saved as "wa".
+const recentMessageFormatWithMeta = "wa+meta"
+
+var (
+	RetryReasonUnknownError                 = 0
+	RetryReasonSignalErrorNoSession         = 1
+	RetryReasonSignalErrorInvalidKey        = 2
+	RetryReasonSignalErrorInvalidKeyId      = 3
+	RetryReasonSignalErrorInvalidMessage    = 4
+	RetryReasonSignalErrorInvalidSignature  = 5
+	RetryReasonSignalErrorFutureMessage     = 6
+	RetryReasonSignalErrorBadMac            = 7
+	RetryReasonSignalErrorInvalidSession    = 8
+	RetryReasonSignalErrorInvalidMsgKey     = 9
+	RetryReasonBadBroadcastEphemeralSetting = 10
+	RetryReasonUnknownCompanionNoPrekey     = 11
+	RetryReasonAdvFailure                   = 12
+	RetryReasonStatusRevokeDelay            = 13
+)
+
+func getRetryReasonFromError(err error) int {
+	switch {
+	case errors.Is(err, signalerror.ErrBadMAC):
+		return RetryReasonSignalErrorBadMac
+	case errors.Is(err, signalerror.ErrNoSessionForUser),
+		errors.Is(err, signalerror.ErrNoSenderKeyForUser):
+		return RetryReasonSignalErrorNoSession
+	case errors.Is(err, signalerror.ErrWrongMessageVersion),
+		errors.Is(err, signalerror.ErrOldMessageVersion),
+		errors.Is(err, signalerror.ErrUnknownMessageVersion),
+		errors.Is(err, signalerror.ErrIncompleteMessage):
+		return RetryReasonSignalErrorInvalidMessage
+	case errors.Is(err, signalerror.ErrInvalidSignature),
+		errors.Is(err, signalerror.ErrSenderKeyStateVerificationFailed):
+		return RetryReasonSignalErrorInvalidSignature
+	case errors.Is(err, signalerror.ErrNoSignedPreKey):
+		return RetryReasonSignalErrorInvalidKey
+	case errors.Is(err, signalerror.ErrNoSenderKeyStateForID):
+		return RetryReasonSignalErrorInvalidKeyId
+	case errors.Is(err, signalerror.ErrTooFarIntoFuture):
+		return RetryReasonSignalErrorFutureMessage
+	}
+	return RetryReasonUnknownError
 }
 
 type cachedRecentMessage struct {
-	format  string
-	payload []byte
+	bizNodes []waBinary.Node
+	format   string
+	payload  []byte
 }
 
 func (rm RecentMessage) IsEmpty() bool {
@@ -55,6 +112,10 @@ func (rm RecentMessage) IsEmpty() bool {
 }
 
 func (cli *Client) addRecentMessage(ctx context.Context, to types.JID, id types.MessageID, wa *waE2E.Message, fb *waMsgApplication.MessageApplication) error {
+	return cli.addRecentMessageWithBiz(ctx, to, id, wa, fb, nil, nil)
+}
+
+func (cli *Client) addRecentMessageWithBiz(ctx context.Context, to types.JID, id types.MessageID, wa *waE2E.Message, fb *waMsgApplication.MessageApplication, bizNodes []waBinary.Node, meta *waBinary.Node) error {
 	var payload []byte
 	var format string
 	var err error
@@ -64,6 +125,12 @@ func (cli *Client) addRecentMessage(ctx context.Context, to types.JID, id types.
 	} else if fb != nil {
 		payload, err = proto.Marshal(fb)
 		format = "fb"
+	}
+	if err == nil && wa != nil && meta != nil {
+		var metaPayload []byte
+		metaPayload, err = waBinary.Marshal(*meta)
+		payload = slices.Concat(binary.AppendUvarint(nil, uint64(len(metaPayload))), metaPayload, payload)
+		format = recentMessageFormatWithMeta
 	}
 	if err != nil {
 		return fmt.Errorf("failed to marshal message for retry cache: %w", err)
@@ -86,7 +153,7 @@ func (cli *Client) addRecentMessage(ctx context.Context, to types.JID, id types.
 		cli.recentMessagesMap = make(map[recentMessageKey]cachedRecentMessage)
 	}
 	if _, exists := cli.recentMessagesMap[key]; exists {
-		cli.recentMessagesMap[key] = cachedRecentMessage{format: format, payload: payload}
+		cli.recentMessagesMap[key] = cachedRecentMessage{format: format, payload: payload, bizNodes: bizNodes}
 		cli.recentMessagesLock.Unlock()
 		return nil
 	}
@@ -97,7 +164,7 @@ func (cli *Client) addRecentMessage(ctx context.Context, to types.JID, id types.
 		cli.recentMessagesList[cli.recentMessagesPtr] = key
 		cli.recentMessagesPtr = (cli.recentMessagesPtr + 1) % recentMessagesSize
 	}
-	cli.recentMessagesMap[key] = cachedRecentMessage{format: format, payload: payload}
+	cli.recentMessagesMap[key] = cachedRecentMessage{format: format, payload: payload, bizNodes: bizNodes}
 	cli.recentMessagesLock.Unlock()
 	return nil
 }
@@ -112,6 +179,9 @@ func (cli *Client) getRecentMessage(to types.JID, id types.MessageID) RecentMess
 	message, err := parseRecentMessage(cached.format, cached.payload)
 	if err != nil {
 		return RecentMessage{}
+	}
+	if len(cached.bizNodes) > 0 {
+		message.bizNodes = &cached.bizNodes
 	}
 	return *message
 }
@@ -158,6 +228,19 @@ func parseRecentMessage(format string, buf []byte) (*RecentMessage, error) {
 	var rm RecentMessage
 	var err error
 	switch format {
+	case recentMessageFormatWithMeta:
+		length, size := binary.Uvarint(buf)
+		if size <= 0 || length > uint64(len(buf)-size) {
+			return nil, errors.New("invalid meta length in retry store")
+		}
+		metaPayload, waPayload := buf[size:size+int(length)], buf[size+int(length):]
+		if metaPayload, err = waBinary.Unpack(metaPayload); err != nil {
+			return nil, fmt.Errorf("failed to unpack meta in retry store: %w", err)
+		} else if rm.meta, err = waBinary.Unmarshal(metaPayload); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal meta in retry store: %w", err)
+		}
+		rm.wa = &waE2E.Message{}
+		err = proto.Unmarshal(waPayload, rm.wa)
 	case "wa":
 		rm.wa = &waE2E.Message{}
 		err = proto.Unmarshal(buf, rm.wa)
@@ -278,6 +361,9 @@ func (cli *Client) handleRetryReceipt(ctx context.Context, receipt *events.Recei
 	} else if msg == nil {
 		return fmt.Errorf("couldn't find message %s", messageID)
 	}
+	if msg.bizNodes == nil && buttonsNeedCallerBizNode(msg.wa) {
+		return fmt.Errorf("can't retry %s without its original biz node: %w", messageID, ErrButtonsMessageUnsupported)
+	}
 	if cli.isShadow() && msg.fb != nil {
 		return ErrShadowV3Unsupported
 	}
@@ -388,6 +474,9 @@ func (cli *Client) handleRetryReceipt(ctx context.Context, receipt *events.Recei
 	if msg.wa != nil {
 		msgAttrs.MediaType = getMediaTypeFromMessage(msg.wa)
 		msgAttrs.Type = getTypeFromMessage(msg.wa)
+		if hidesDecryptFail(msg.wa) {
+			encAttrs["decrypt-fail"] = string(events.DecryptFailHide)
+		}
 	} else if fbConsumerMsg != nil {
 		msgAttrs = getAttrsFromFBMessage(fbConsumerMsg)
 	} else {
@@ -450,12 +539,14 @@ func (cli *Client) handleRetryReceipt(ctx context.Context, receipt *events.Recei
 	}
 	if edit, ok := node.Attrs["edit"]; ok {
 		attrs["edit"] = edit
+	} else if msg.wa != nil {
+		if editAttr := getEditAttribute(msg.wa); editAttr != "" {
+			attrs["edit"] = string(editAttr)
+		}
 	}
 	var content []waBinary.Node
 	if msg.wa != nil {
-		content = cli.getMessageContent(
-			*encrypted, msg.wa, attrs, includeDeviceIdentity, nodeExtraParams{},
-		)
+		content = cli.getRetryMessageContent(*encrypted, msg, attrs, includeDeviceIdentity)
 	} else {
 		content = []waBinary.Node{
 			*encrypted,
@@ -520,6 +611,9 @@ func (cli *Client) delayedRequestMessageFromPhone(info *types.MessageInfo) {
 }
 
 func (cli *Client) immediateRequestMessageFromPhone(ctx context.Context, info *types.MessageInfo) {
+	if !cli.AutomaticMessageRerequestFromPhone || cli.MessengerConfig != nil {
+		return
+	}
 	_, err := cli.SendPeerMessage(ctx, cli.BuildUnavailableMessageRequest(info.Chat, info.Sender, info.ID))
 	if err != nil {
 		cli.Log.Warnf("Failed to send request for unavailable message %s to phone: %v", info.ID, err)
@@ -537,7 +631,7 @@ func (cli *Client) clearDelayedMessageRequests() {
 }
 
 // sendRetryReceipt sends a retry receipt for an incoming message.
-func (cli *Client) sendRetryReceipt(ctx context.Context, node *waBinary.Node, info *types.MessageInfo, forceIncludeIdentity bool) {
+func (cli *Client) sendRetryReceipt(ctx context.Context, node *waBinary.Node, info *types.MessageInfo, forceIncludeIdentity bool, errorCode int) {
 	id, _ := node.Attrs["id"].(string)
 	children := node.GetChildren()
 	var retryCountInMsg int
@@ -584,16 +678,23 @@ func (cli *Client) sendRetryReceipt(ctx context.Context, node *waBinary.Node, in
 	if info.Type == "peer_msg" && info.IsFromMe {
 		attrs["category"] = "peer"
 	}
+
+	retryAttrs := waBinary.Attrs{
+		"count": retryCount,
+		"id":    id,
+		"t":     node.Attrs["t"],
+		"v":     1,
+	}
+
+	if errorCode != 0 {
+		retryAttrs["error"] = errorCode
+	}
+
 	payload := waBinary.Node{
 		Tag:   "receipt",
 		Attrs: attrs,
 		Content: []waBinary.Node{
-			{Tag: "retry", Attrs: waBinary.Attrs{
-				"count": retryCount,
-				"id":    id,
-				"t":     node.Attrs["t"],
-				"v":     1,
-			}},
+			{Tag: "retry", Attrs: retryAttrs},
 			{Tag: "registration", Content: registrationIDBytes[:]},
 		},
 	}
@@ -625,4 +726,15 @@ func (cli *Client) sendRetryReceipt(ctx context.Context, node *waBinary.Node, in
 	if err != nil {
 		cli.Log.Errorf("Failed to send retry receipt for %s: %v", id, err)
 	}
+}
+
+// getRetryMessageContent rebuilds the content of a retried WA message, replaying
+// the caller's biz and meta nodes from the original send so the retry matches it.
+func (cli *Client) getRetryMessageContent(encrypted waBinary.Node, msg *RecentMessage, attrs waBinary.Attrs, includeDeviceIdentity bool) []waBinary.Node {
+	extraParams := nodeExtraParams{metaNode: msg.meta}
+	if msg.bizNodes != nil {
+		biz := cloneNodes(*msg.bizNodes)
+		extraParams.additionalNodes = &biz
+	}
+	return cli.getMessageContent(encrypted, msg.wa, attrs, includeDeviceIdentity, extraParams)
 }

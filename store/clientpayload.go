@@ -122,7 +122,7 @@ var BaseClientPayload = &waWa6.ClientPayload{
 }
 
 var DeviceProps = &waCompanionReg.DeviceProps{
-	Os: new("whatsmeow"),
+	Os: new("Windows"),
 	Version: &waCompanionReg.DeviceProps_AppVersion{
 		Primary:   proto.Uint32(0),
 		Secondary: proto.Uint32(1),
@@ -153,7 +153,7 @@ var DeviceProps = &waCompanionReg.DeviceProps{
 		SupportHatchHistory:                      new(true),
 		SupportInlineContacts:                    new(true),
 	},
-	PlatformType:    waCompanionReg.DeviceProps_UNKNOWN.Enum(),
+	PlatformType:    waCompanionReg.DeviceProps_CHROME.Enum(),
 	RequireFullSync: new(false),
 }
 

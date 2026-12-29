@@ -1025,3 +1025,44 @@ func TestGuestPreKeyUploadAttemptsAreSerializedAndThrottled(t *testing.T) {
 		}
 	}
 }
+
+// The client must ask for a batch that fits the store after part of the initial one was consumed.
+func TestGuestClientRefillsPreKeys(t *testing.T) {
+	device := NewDevice(nil)
+	cli, err := NewClient(device, &Registration{
+		LID: types.NewJID("123456789", types.HiddenUserServer), Name: "Ada", Browser: DefaultBrowser,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := device.PreKeys.(*memoryStore)
+	now := time.Unix(1000, 0)
+	m.now = func() time.Time { return now }
+	ctx := t.Context()
+
+	// There is no connection, so the keys are generated and then stay pending.
+	//lint:ignore SA1019 The refill has to go through the client, which picks the batch size.
+	upload := cli.DangerousInternals().UploadPreKeys
+	upload(ctx, true)
+	if len(m.preKeys) != 812 {
+		t.Fatalf("initial upload prepared %d keys, want 812", len(m.preKeys))
+	}
+	for id := uint32(1); id <= 812; id++ {
+		if key, _ := m.GetPreKey(ctx, id); key == nil {
+			t.Fatalf("prekey %d is missing", id)
+		}
+	}
+	if err = m.MarkPreKeysAsUploaded(ctx, 812); err != nil {
+		t.Fatal(err)
+	}
+	for id := uint32(1); id <= 300; id++ {
+		if err = m.RemovePreKey(ctx, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now = now.Add(11 * time.Minute)
+	upload(ctx, false)
+	if len(m.preKeys) != 562 {
+		t.Fatalf("store has %d keys after the refill, want 512 kept and 50 new", len(m.preKeys))
+	}
+}

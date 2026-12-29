@@ -23,8 +23,9 @@ import (
 )
 
 const (
-	// WantedPreKeyCount is the number of prekeys that the client should upload to the WhatsApp servers in a single batch.
-	WantedPreKeyCount = 50
+	// WantedPreKeyCount is the size of a regular upload batch for remote Signal stores and guests.
+	WantedPreKeyCount      = 50
+	wantedLocalPreKeyCount = 812
 	// MinPreKeyCount is the number of prekeys when the client will upload a new batch of prekeys to the WhatsApp servers.
 	MinPreKeyCount = 5
 )
@@ -62,6 +63,13 @@ type preKeyUploadOptions struct {
 	skipPQ bool
 }
 
+// limitedPreKeyStore is implemented by stores that can't hold a full batch on top of
+// the keys they keep, such as the one for guests. The count must be between 1 and
+// wantedLocalPreKeyCount; with any other value nothing is uploaded.
+type limitedPreKeyStore interface {
+	RegularPreKeyUploadCount() int
+}
+
 func (cli *Client) uploadPreKeysWith(ctx context.Context, opts preKeyUploadOptions) {
 	initialUpload := opts.initial
 	if cli.isShadow() {
@@ -73,22 +81,33 @@ func (cli *Client) uploadPreKeysWith(ctx context.Context, opts preKeyUploadOptio
 	}
 	cli.uploadPreKeysLock.Lock()
 	defer cli.uploadPreKeysLock.Unlock()
+	wantedCount := wantedLocalPreKeyCount
+	if !initialUpload {
+		if cli.isRemoteSignal() {
+			wantedCount = WantedPreKeyCount
+		} else if limited, ok := cli.Store.PreKeys.(limitedPreKeyStore); ok {
+			wantedCount = limited.RegularPreKeyUploadCount()
+			if wantedCount < 1 || wantedCount > wantedLocalPreKeyCount {
+				cli.Log.Errorf("Not uploading prekeys: store asked for an invalid batch of %d", wantedCount)
+				return
+			}
+		}
+	}
 	if !opts.repair && cli.lastPreKeyUpload.Add(10*time.Minute).After(time.Now()) {
 		sc, _ := cli.getServerPreKeyCount(ctx)
-		if sc >= WantedPreKeyCount {
+		if sc >= wantedCount {
 			cli.Log.Debugf("Canceling prekey upload request due to likely race condition")
 			return
 		}
 	}
 	var registrationIDBytes [4]byte
 	binary.BigEndian.PutUint32(registrationIDBytes[:], cli.Store.RegistrationID)
-	wantedCount := WantedPreKeyCount
-	if initialUpload {
-		wantedCount = 812
-	}
 	preKeys, err := cli.Store.PreKeys.GetOrGenPreKeys(ctx, uint32(wantedCount))
 	if err != nil {
 		cli.Log.Errorf("Failed to get prekeys to upload: %v", err)
+		return
+	} else if len(preKeys) == 0 {
+		cli.Log.Errorf("Not uploading prekeys: store returned none of the %d requested", wantedCount)
 		return
 	}
 	cli.Log.Infof("Uploading %d new prekeys to server", len(preKeys))

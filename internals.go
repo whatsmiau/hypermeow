@@ -22,6 +22,7 @@ import (
 	"github.com/polymorfa/hypermeow/proto/waMsgApplication"
 	"github.com/polymorfa/hypermeow/proto/waMsgTransport"
 	"github.com/polymorfa/hypermeow/proto/waServerSync"
+	"github.com/polymorfa/hypermeow/proto/waWa6"
 	"github.com/polymorfa/hypermeow/socket"
 	"github.com/polymorfa/hypermeow/store"
 	"github.com/polymorfa/hypermeow/types"
@@ -131,6 +132,14 @@ func (int *DangerousInternalClient) GetUserAgent() string {
 	return int.c.getUserAgent()
 }
 
+func (int *DangerousInternalClient) GetMediaOrigin() string {
+	return int.c.getMediaOrigin()
+}
+
+func (int *DangerousInternalClient) WaitForConnection(ctx context.Context) bool {
+	return int.c.waitForConnection(ctx)
+}
+
 func (int *DangerousInternalClient) Connect(ctx context.Context) error {
 	return int.c.connect(ctx)
 }
@@ -173,6 +182,14 @@ func (int *DangerousInternalClient) MakeFrameHandler(queue chan *waBinary.Node) 
 
 func (int *DangerousInternalClient) HandleFrame(ctx context.Context, data []byte, queue chan *waBinary.Node) {
 	int.c.handleFrame(ctx, data, queue)
+}
+
+func (int *DangerousInternalClient) DecodeFrame(data []byte) *waBinary.Node {
+	return int.c.decodeFrame(data)
+}
+
+func (int *DangerousInternalClient) HandleDecodedNode(ctx context.Context, node *waBinary.Node, queue chan *waBinary.Node) {
+	int.c.handleDecodedNode(ctx, node, queue)
 }
 
 func (int *DangerousInternalClient) HandleOutOfBandNode(node *waBinary.Node) {
@@ -271,24 +288,12 @@ func (int *DangerousInternalClient) DownloadEncryptedMedia(ctx context.Context, 
 	return int.c.downloadEncryptedMedia(ctx, url, checksum)
 }
 
-func (int *DangerousInternalClient) DownloadAndDecryptToFile(ctx context.Context, url string, mediaKey []byte, appInfo MediaType, fileEncSHA256, fileSHA256 []byte, file File) error {
-	return int.c.downloadAndDecryptToFile(ctx, url, mediaKey, appInfo, fileEncSHA256, fileSHA256, file)
-}
-
-func (int *DangerousInternalClient) DownloadPossiblyEncryptedMediaWithRetriesToFile(ctx context.Context, url string, checksum []byte, file File) (mac []byte, err error) {
-	return int.c.downloadPossiblyEncryptedMediaWithRetriesToFile(ctx, url, checksum, file)
-}
-
-func (int *DangerousInternalClient) DownloadMediaToFile(ctx context.Context, url string, file io.Writer) (int64, []byte, error) {
-	return int.c.downloadMediaToFile(ctx, url, file)
-}
-
-func (int *DangerousInternalClient) DownloadEncryptedMediaToFile(ctx context.Context, url string, checksum []byte, file File) ([]byte, error) {
-	return int.c.downloadEncryptedMediaToFile(ctx, url, checksum, file)
-}
-
 func (int *DangerousInternalClient) SendGroupIQ(ctx context.Context, iqType infoQueryType, jid types.JID, content waBinary.Node) (*waBinary.Node, error) {
 	return int.c.sendGroupIQ(ctx, iqType, jid, content)
+}
+
+func (int *DangerousInternalClient) UpdateGroupParticipants(ctx context.Context, jid types.JID, participantChanges []types.JID, action ParticipantChange, actionAttrs waBinary.Attrs) ([]types.GroupParticipant, error) {
+	return int.c.updateGroupParticipants(ctx, jid, participantChanges, action, actionAttrs)
 }
 
 func (int *DangerousInternalClient) CacheGroupInfo(groupInfo *types.GroupInfo, lock bool) ([]store.LIDMapping, []store.RedactedPhoneEntry) {
@@ -335,8 +340,36 @@ func (int *DangerousInternalClient) ParseGroupNotification(node *waBinary.Node) 
 	return int.c.parseGroupNotification(node)
 }
 
+func (int *DangerousInternalClient) MarshalClientPayload() ([]byte, error) {
+	return int.c.marshalClientPayload()
+}
+
+func (int *DangerousInternalClient) HandshakeCertAuthority() [32]byte {
+	return int.c.handshakeCertAuthority()
+}
+
 func (int *DangerousInternalClient) DoHandshake(fs *socket.FrameSocket, ephemeralKP keys.KeyPair) (chan *waBinary.Node, error) {
 	return int.c.doHandshake(fs, ephemeralKP)
+}
+
+func (int *DangerousInternalClient) DoXXHandshake(fs *socket.FrameSocket, ephemeralKP keys.KeyPair, pq bool) (chan *waBinary.Node, error) {
+	return int.c.doXXHandshake(fs, ephemeralKP, pq)
+}
+
+func (int *DangerousInternalClient) DoIKHandshake(fs *socket.FrameSocket, ephemeralKP keys.KeyPair, cached *ServerNoiseKeys) (chan *waBinary.Node, error) {
+	return int.c.doIKHandshake(fs, ephemeralKP, cached)
+}
+
+func (int *DangerousInternalClient) DoIKKemFSHandshake(fs *socket.FrameSocket, ephemeralKP keys.KeyPair, cached *ServerNoiseKeys) (chan *waBinary.Node, error) {
+	return int.c.doIKKemFSHandshake(fs, ephemeralKP, cached)
+}
+
+func (int *DangerousInternalClient) FinishXXServerHello(nh *socket.NoiseHandshake, fs *socket.FrameSocket, ephemeralKP keys.KeyPair, serverHello *waWa6.HandshakeMessage_ServerHello, clientFinishPayloadBytes []byte, pq bool, cacheServerKeys bool) (chan *waBinary.Node, error) {
+	return int.c.finishXXServerHello(nh, fs, ephemeralKP, serverHello, clientFinishPayloadBytes, pq, cacheServerKeys)
+}
+
+func (int *DangerousInternalClient) FinalizeHandshakeSocket(nh *socket.NoiseHandshake, fs *socket.FrameSocket) (chan *waBinary.Node, error) {
+	return int.c.finalizeHandshakeSocket(nh, fs)
 }
 
 func (int *DangerousInternalClient) KeepAliveLoop(ctx, connCtx context.Context) {
@@ -345,6 +378,10 @@ func (int *DangerousInternalClient) KeepAliveLoop(ctx, connCtx context.Context) 
 
 func (int *DangerousInternalClient) SendKeepAlive(ctx context.Context) (isSuccess, shouldContinue bool) {
 	return int.c.sendKeepAlive(ctx)
+}
+
+func (int *DangerousInternalClient) IsKeepAliveNode(node *waBinary.Node) bool {
+	return int.c.isKeepAliveNode(node)
 }
 
 func (int *DangerousInternalClient) RefreshMediaConn(ctx context.Context, force bool) (*MediaConn, error) {
@@ -411,8 +448,12 @@ func (int *DangerousInternalClient) ClearUntrustedIdentity(ctx context.Context, 
 	return int.c.clearUntrustedIdentity(ctx, target)
 }
 
-func (int *DangerousInternalClient) BufferedDecrypt(ctx context.Context, ciphertext []byte, serverTimestamp time.Time, decrypt func(context.Context) ([]byte, error), extraHashData ...string) (plaintext []byte, ciphertextHash [32]byte, err error) {
+func (int *DangerousInternalClient) BufferedDecrypt(ctx context.Context, ciphertext []byte, serverTimestamp time.Time, decrypt func(context.Context) ([]byte, error), extraHashData ...string) ([]byte, [32]byte, error) {
 	return int.c.bufferedDecrypt(ctx, ciphertext, serverTimestamp, decrypt, extraHashData...)
+}
+
+func (int *DangerousInternalClient) BufferedDecryptPrepared(ctx context.Context, ciphertext []byte, serverTimestamp time.Time, prepare func(context.Context) error, decrypt func(context.Context) ([]byte, error), extraHashData ...string) (plaintext []byte, ciphertextHash [32]byte, err error) {
+	return int.c.bufferedDecryptPrepared(ctx, ciphertext, serverTimestamp, prepare, decrypt, extraHashData...)
 }
 
 func (int *DangerousInternalClient) DecryptDM(ctx context.Context, child *waBinary.Node, from types.JID, isPreKey bool, serverTS time.Time) ([]byte, *[32]byte, error) {
@@ -547,6 +588,10 @@ func (int *DangerousInternalClient) HandleDeviceNotification(ctx context.Context
 	int.c.handleDeviceNotification(ctx, node)
 }
 
+func (int *DangerousInternalClient) HandleFBCallNotification(ctx context.Context, node *waBinary.Node) bool {
+	return int.c.handleFBCallNotification(ctx, node)
+}
+
 func (int *DangerousInternalClient) HandleFBDeviceNotification(ctx context.Context, node *waBinary.Node) {
 	int.c.handleFBDeviceNotification(ctx, node)
 }
@@ -659,8 +704,16 @@ func (int *DangerousInternalClient) UploadPreKeys(ctx context.Context, initialUp
 	int.c.uploadPreKeys(ctx, initialUpload)
 }
 
+func (int *DangerousInternalClient) UploadPreKeysWith(ctx context.Context, opts preKeyUploadOptions) {
+	int.c.uploadPreKeysWith(ctx, opts)
+}
+
 func (int *DangerousInternalClient) FetchPreKeysNoError(ctx context.Context, retryDevices []types.JID) map[types.JID]*prekey.Bundle {
 	return int.c.fetchPreKeysNoError(ctx, retryDevices)
+}
+
+func (int *DangerousInternalClient) FetchPreKeysNoErrorPQ(ctx context.Context, retryDevices []types.JID, pqSupport bool) map[types.JID]*prekey.Bundle {
+	return int.c.fetchPreKeysNoErrorPQ(ctx, retryDevices, pqSupport)
 }
 
 func (int *DangerousInternalClient) FetchPreKeysWithIdentityNoError(ctx context.Context, devices []types.JID) map[types.JID]FetchedPreKey {
@@ -669,6 +722,10 @@ func (int *DangerousInternalClient) FetchPreKeysWithIdentityNoError(ctx context.
 
 func (int *DangerousInternalClient) FetchPreKeys(ctx context.Context, users []types.JID) (map[types.JID]preKeyResp, error) {
 	return int.c.fetchPreKeys(ctx, users)
+}
+
+func (int *DangerousInternalClient) FetchPreKeysPQ(ctx context.Context, users []types.JID, pqSupport bool) (map[types.JID]preKeyResp, error) {
+	return int.c.fetchPreKeysPQ(ctx, users, pqSupport)
 }
 
 func (int *DangerousInternalClient) HandleChatState(ctx context.Context, node *waBinary.Node) {
@@ -759,8 +816,16 @@ func (int *DangerousInternalClient) RetryFrame(ctx context.Context, reqType, id 
 	return int.c.retryFrame(ctx, reqType, id, data, origResp, timeout)
 }
 
+func (int *DangerousInternalClient) SendRetriedFrame(ctx context.Context, reqType, id string, data []byte, send func(context.Context, []byte) error, timeout time.Duration) (*waBinary.Node, error) {
+	return int.c.sendRetriedFrame(ctx, reqType, id, data, send, timeout)
+}
+
 func (int *DangerousInternalClient) AddRecentMessage(ctx context.Context, to types.JID, id types.MessageID, wa *waE2E.Message, fb *waMsgApplication.MessageApplication) error {
 	return int.c.addRecentMessage(ctx, to, id, wa, fb)
+}
+
+func (int *DangerousInternalClient) AddRecentMessageWithBiz(ctx context.Context, to types.JID, id types.MessageID, wa *waE2E.Message, fb *waMsgApplication.MessageApplication, bizNodes []waBinary.Node, meta *waBinary.Node) error {
+	return int.c.addRecentMessageWithBiz(ctx, to, id, wa, fb, bizNodes, meta)
 }
 
 func (int *DangerousInternalClient) GetRecentMessage(to types.JID, id types.MessageID) RecentMessage {
@@ -803,8 +868,12 @@ func (int *DangerousInternalClient) ClearDelayedMessageRequests() {
 	int.c.clearDelayedMessageRequests()
 }
 
-func (int *DangerousInternalClient) SendRetryReceipt(ctx context.Context, node *waBinary.Node, info *types.MessageInfo, forceIncludeIdentity bool) {
-	int.c.sendRetryReceipt(ctx, node, info, forceIncludeIdentity)
+func (int *DangerousInternalClient) GetRetryMessageContent(encrypted waBinary.Node, msg *RecentMessage, attrs waBinary.Attrs, includeDeviceIdentity bool) []waBinary.Node {
+	return int.c.getRetryMessageContent(encrypted, msg, attrs, includeDeviceIdentity)
+}
+
+func (int *DangerousInternalClient) SendMessage(ctx context.Context, to types.JID, message *waE2E.Message, classifyDelivery bool, extra ...SendRequestExtra) (resp SendResponse, err error) {
+	return int.c.sendMessage(ctx, to, message, classifyDelivery, extra...)
 }
 
 func (int *DangerousInternalClient) SendNewsletter(ctx context.Context, to types.JID, id types.MessageID, message *waE2E.Message, mediaID string, timings *MessageDebugTimings) ([]byte, error) {
@@ -837,6 +906,10 @@ func (int *DangerousInternalClient) PrepareMessageNode(ctx context.Context, to t
 
 func (int *DangerousInternalClient) MakeDeviceIdentityNode() waBinary.Node {
 	return int.c.makeDeviceIdentityNode()
+}
+
+func (int *DangerousInternalClient) FillMissingDeviceLIDs(ctx context.Context, devices []types.JID, mappings map[types.JID]types.JID) (map[types.JID]types.JID, error) {
+	return int.c.fillMissingDeviceLIDs(ctx, devices, mappings)
 }
 
 func (int *DangerousInternalClient) EncryptMessageForDevices(ctx context.Context, allDevices []types.JID, id string, msgPlaintext, dsmPlaintext []byte, encAttrs waBinary.Attrs) ([]waBinary.Node, bool, error) {
