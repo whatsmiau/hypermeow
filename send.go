@@ -342,7 +342,7 @@ func (cli *Client) sendMessage(ctx context.Context, to types.JID, message *waE2E
 		err = ErrRecipientADJID
 		return
 	}
-	if containsButtonsMessage(message) && !isSupportedButtonsMessage(to, message, req) {
+	if countButtonsMessages(message) > 0 && !isSupportedButtonsMessage(to, message, req) {
 		err = ErrButtonsMessageUnsupported
 		return
 	}
@@ -1185,29 +1185,33 @@ func getButtonTypeFromMessage(msg *waE2E.Message) string {
 	}
 }
 
-// containsButtonsMessage reports whether a message carries a buttonsMessage, plain, in any wrapper
-// or as the new content of an edit. Quoted messages don't count.
-func containsButtonsMessage(msg *waE2E.Message) bool {
+// countButtonsMessages counts every buttonsMessage in a message: plain, in any wrapper or as the new
+// content of an edit. Quoted messages don't count.
+func countButtonsMessages(msg *waE2E.Message) int {
 	if msg == nil {
-		return false
+		return 0
 	}
-	found := msg.ButtonsMessage != nil || containsButtonsMessage(msg.GetProtocolMessage().GetEditedMessage())
+	count := countButtonsMessages(msg.GetProtocolMessage().GetEditedMessage())
+	if msg.ButtonsMessage != nil {
+		count++
+	}
 	msg.ProtoReflect().Range(func(field protoreflect.FieldDescriptor, value protoreflect.Value) bool {
-		if !found && field.Message() != nil && !field.IsList() && !field.IsMap() {
+		if field.Message() != nil && !field.IsList() && !field.IsMap() {
 			if wrapper, ok := value.Message().Interface().(interface{ GetMessage() *waE2E.Message }); ok {
-				found = containsButtonsMessage(wrapper.GetMessage())
+				count += countButtonsMessages(wrapper.GetMessage())
 			}
 		}
-		return !found
+		return true
 	})
-	return found
+	return count
 }
 
 // isSupportedButtonsMessage reports whether SendMessage accepts a message with a buttonsMessage.
-// The only supported form is directly in a documentWithCaptionMessage, with the caller's own <biz>
-// node, to a destination that additional nodes are sent to.
+// The only supported form is a single one directly in a documentWithCaptionMessage, with the caller's
+// own <biz> node, to a destination that additional nodes are sent to.
 func isSupportedButtonsMessage(to types.JID, msg *waE2E.Message, req SendRequestExtra) bool {
-	return msg.GetDocumentWithCaptionMessage().GetMessage().GetButtonsMessage() != nil &&
+	return countButtonsMessages(msg) == 1 &&
+		msg.GetDocumentWithCaptionMessage().GetMessage().GetButtonsMessage() != nil &&
 		req.AdditionalNodes != nil && hasBizNode(*req.AdditionalNodes) &&
 		!req.Peer && to.Server != types.NewsletterServer
 }
@@ -1216,7 +1220,8 @@ func isSupportedButtonsMessage(to types.JID, msg *waE2E.Message, req SendRequest
 // without the caller's <biz> node. One is only generated for the forms sent before SendMessage
 // refused them: plain or in a view-once or ephemeral wrapper.
 func buttonsNeedCallerBizNode(msg *waE2E.Message) bool {
-	return containsButtonsMessage(msg) && unwrapBusinessMessage(msg).GetButtonsMessage() == nil
+	count := countButtonsMessages(msg)
+	return count > 1 || (count == 1 && unwrapBusinessMessage(msg).GetButtonsMessage() == nil)
 }
 
 // unwrapBusinessMessage follows only the view-once and ephemeral wrappers.

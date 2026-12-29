@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	// WantedPreKeyCount is the size of a regular upload batch for remote Signal stores.
+	// WantedPreKeyCount is the size of a regular upload batch for remote Signal stores and guests.
 	WantedPreKeyCount      = 50
 	wantedLocalPreKeyCount = 812
 	// MinPreKeyCount is the number of prekeys when the client will upload a new batch of prekeys to the WhatsApp servers.
@@ -63,6 +63,12 @@ type preKeyUploadOptions struct {
 	skipPQ bool
 }
 
+// limitedPreKeyStore is implemented by stores that can't hold a full batch on top of
+// the keys they keep, such as the one for guests.
+type limitedPreKeyStore interface {
+	RegularPreKeyUploadCount() int
+}
+
 func (cli *Client) uploadPreKeysWith(ctx context.Context, opts preKeyUploadOptions) {
 	initialUpload := opts.initial
 	if cli.isShadow() {
@@ -75,8 +81,12 @@ func (cli *Client) uploadPreKeysWith(ctx context.Context, opts preKeyUploadOptio
 	cli.uploadPreKeysLock.Lock()
 	defer cli.uploadPreKeysLock.Unlock()
 	wantedCount := wantedLocalPreKeyCount
-	if cli.isRemoteSignal() && !initialUpload {
-		wantedCount = WantedPreKeyCount
+	if !initialUpload {
+		if cli.isRemoteSignal() {
+			wantedCount = WantedPreKeyCount
+		} else if limited, ok := cli.Store.PreKeys.(limitedPreKeyStore); ok {
+			wantedCount = limited.RegularPreKeyUploadCount()
+		}
 	}
 	if !opts.repair && cli.lastPreKeyUpload.Add(10*time.Minute).After(time.Now()) {
 		sc, _ := cli.getServerPreKeyCount(ctx)

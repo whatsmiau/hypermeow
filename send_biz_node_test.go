@@ -52,6 +52,13 @@ func docWithCaption(m *waE2E.Message) *waE2E.Message {
 	return &waE2E.Message{DocumentWithCaptionMessage: futureProof(m)}
 }
 
+// mixedButtons has the supported form next to a plain buttonsMessage.
+func mixedButtons() *waE2E.Message {
+	message := docWithCaption(testButtons())
+	message.ButtonsMessage = &waE2E.ButtonsMessage{}
+	return message
+}
+
 // deviceSent wraps the message the same way handleRetryReceipt does for retries
 // to our own devices.
 func deviceSent(m *waE2E.Message) *waE2E.Message {
@@ -321,6 +328,10 @@ func TestSendMessageButtonsRequireCallerBizNode(t *testing.T) {
 		{"device sent without biz", deviceSent(testButtons()), SendRequestExtra{}, ErrButtonsMessageUnsupported},
 		{"plain with biz", testButtons(), SendRequestExtra{AdditionalNodes: &biz}, ErrButtonsMessageUnsupported},
 		{"device sent with biz", deviceSent(docWithCaption(testButtons())), SendRequestExtra{AdditionalNodes: &biz}, ErrButtonsMessageUnsupported},
+		{"plain and wrapped with biz", mixedButtons(), SendRequestExtra{AdditionalNodes: &biz}, ErrButtonsMessageUnsupported},
+		{"two wrapped with biz", &waE2E.Message{
+			DocumentWithCaptionMessage: futureProof(testButtons()), ViewOnceMessage: futureProof(testButtons()),
+		}, SendRequestExtra{AdditionalNodes: &biz}, ErrButtonsMessageUnsupported},
 		{"group status with biz", &waE2E.Message{GroupStatusMessage: futureProof(testButtons())}, SendRequestExtra{AdditionalNodes: &biz}, ErrButtonsMessageUnsupported},
 		{"wrapper not followed by UnwrapMessage", &waE2E.Message{StatusMentionMessage: futureProof(testButtons())}, SendRequestExtra{}, ErrButtonsMessageUnsupported},
 		{"edit", cli.BuildEdit(to, "ID", docWithCaption(testButtons())), SendRequestExtra{}, ErrButtonsMessageUnsupported},
@@ -420,6 +431,7 @@ func TestRetryRefusesButtonsWithoutCallerBizNode(t *testing.T) {
 	for name, message := range map[string]*waE2E.Message{
 		"document with caption": docWithCaption(testButtons()),
 		"device sent":           deviceSent(testButtons()),
+		"plain and wrapped":     mixedButtons(),
 		"group status":          {GroupStatusMessage: futureProof(testButtons())},
 		"edit":                  original.BuildEdit(chat, "ID", docWithCaption(testButtons())),
 	} {
