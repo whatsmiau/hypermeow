@@ -31,10 +31,11 @@ func (int *DangerousInternalClient) DownloadEncryptedMediaToFile(ctx context.Con
 	return mac, err
 }
 
-func (int *DangerousInternalClient) SendRetryReceipt(ctx context.Context, node *waBinary.Node, info *types.MessageInfo, forceIncludeIdentity bool, reason ...int) {
-	code := RetryReasonUnknownError
-	if len(reason) > 0 {
-		code = reason[0]
-	}
-	int.c.sendRetryReceipt(ctx, node, info, forceIncludeIdentity, code)
+func (int *DangerousInternalClient) SendRetryReceipt(ctx context.Context, node *waBinary.Node, info *types.MessageInfo, forceIncludeIdentity bool) {
+	int.c.sendRetryReceipt(ctx, node, info, forceIncludeIdentity, RetryReasonUnknownError)
+}
+
+// SendRetryReceiptWithReason is SendRetryReceipt with an explicit retry reason code.
+func (int *DangerousInternalClient) SendRetryReceiptWithReason(ctx context.Context, node *waBinary.Node, info *types.MessageInfo, forceIncludeIdentity bool, reason int) {
+	int.c.sendRetryReceipt(ctx, node, info, forceIncludeIdentity, reason)
 }

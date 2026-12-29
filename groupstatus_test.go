@@ -793,3 +793,39 @@ func TestWrappedGroupStatusKeepsMarkers(t *testing.T) {
 		})
 	}
 }
+
+func TestMergeMetaNodesKeepsChildren(t *testing.T) {
+	first := waBinary.Node{Tag: "meta", Attrs: waBinary.Attrs{"a": "1"}, Content: []waBinary.Node{{Tag: "x"}}}
+	second := waBinary.Node{Tag: "meta", Attrs: waBinary.Attrs{"a": "2"}, Content: []waBinary.Node{{Tag: "y"}}}
+	merged := mergeMetaNodes([]waBinary.Node{first, {Tag: "enc"}, second, {Tag: "meta"}})
+	if len(merged) != 2 || merged[0].Tag != "meta" || merged[1].Tag != "enc" || merged[0].Attrs["a"] != "2" {
+		t.Fatalf("merged = %v", merged)
+	}
+	if children := merged[0].GetChildren(); len(children) != 2 || children[0].Tag != "x" || children[1].Tag != "y" {
+		t.Fatalf("children = %v", children)
+	}
+	if len(first.GetChildren()) != 1 || first.Attrs["a"] != "1" {
+		t.Fatal("the caller's node was modified")
+	}
+}
+
+func TestHidesDecryptFail(t *testing.T) {
+	vote := &waE2E.Message{PollUpdateMessage: &waE2E.PollUpdateMessage{}}
+	for name, tt := range map[string]struct {
+		msg  *waE2E.Message
+		want bool
+	}{
+		"text":               {&waE2E.Message{Conversation: new("hi")}, false},
+		"poll":               {&waE2E.Message{PollCreationMessage: &waE2E.PollCreationMessage{}}, false},
+		"vote":               {vote, true},
+		"ephemeral vote":     {&waE2E.Message{EphemeralMessage: futureProof(vote)}, true},
+		"legacy status vote": {&waE2E.Message{GroupStatusMessage: futureProof(vote)}, true},
+		"reaction":           {&waE2E.Message{ReactionMessage: &waE2E.ReactionMessage{Text: new("x")}}, true},
+		"encrypted reaction": {&waE2E.Message{EncReactionMessage: &waE2E.EncReactionMessage{}}, true},
+		"revoke":             {BuildGroupStatusRevoke(testStatusGroup, "ID"), true},
+	} {
+		if got := hidesDecryptFail(tt.msg); got != tt.want {
+			t.Errorf("%s: %v, want %v", name, got, tt.want)
+		}
+	}
+}

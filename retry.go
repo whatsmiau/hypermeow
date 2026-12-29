@@ -48,7 +48,8 @@ type RecentMessage struct {
 	// Only kept in the in-memory cache: messages loaded from the retry store or
 	// GetMessageForRetry fall back to the generated biz node, or are not retried
 	// if they need the caller's (see buttonsNeedCallerBizNode).
-	bizNodes []waBinary.Node
+	// A pointer, so that RecentMessage stays comparable.
+	bizNodes *[]waBinary.Node
 }
 
 var (
@@ -166,7 +167,9 @@ func (cli *Client) getRecentMessage(to types.JID, id types.MessageID) RecentMess
 	if err != nil {
 		return RecentMessage{}
 	}
-	message.bizNodes = cached.bizNodes
+	if len(cached.bizNodes) > 0 {
+		message.bizNodes = &cached.bizNodes
+	}
 	return *message
 }
 
@@ -332,7 +335,7 @@ func (cli *Client) handleRetryReceipt(ctx context.Context, receipt *events.Recei
 	} else if msg == nil {
 		return fmt.Errorf("couldn't find message %s", messageID)
 	}
-	if len(msg.bizNodes) == 0 && buttonsNeedCallerBizNode(msg.wa) {
+	if msg.bizNodes == nil && buttonsNeedCallerBizNode(msg.wa) {
 		return fmt.Errorf("can't retry %s without its original biz node: %w", messageID, ErrButtonsMessageUnsupported)
 	}
 	if cli.isShadow() && msg.fb != nil {
@@ -445,6 +448,9 @@ func (cli *Client) handleRetryReceipt(ctx context.Context, receipt *events.Recei
 	if msg.wa != nil {
 		msgAttrs.MediaType = getMediaTypeFromMessage(msg.wa)
 		msgAttrs.Type = getTypeFromMessage(msg.wa)
+		if hidesDecryptFail(msg.wa) {
+			encAttrs["decrypt-fail"] = string(events.DecryptFailHide)
+		}
 	} else if fbConsumerMsg != nil {
 		msgAttrs = getAttrsFromFBMessage(fbConsumerMsg)
 	} else {
@@ -700,8 +706,8 @@ func (cli *Client) sendRetryReceipt(ctx context.Context, node *waBinary.Node, in
 // the caller's biz nodes from the original send so the retry matches it.
 func (cli *Client) getRetryMessageContent(encrypted waBinary.Node, msg *RecentMessage, attrs waBinary.Attrs, includeDeviceIdentity bool) []waBinary.Node {
 	var extraParams nodeExtraParams
-	if len(msg.bizNodes) > 0 {
-		biz := cloneNodes(msg.bizNodes)
+	if msg.bizNodes != nil {
+		biz := cloneNodes(*msg.bizNodes)
 		extraParams.additionalNodes = &biz
 	}
 	return cli.getMessageContent(encrypted, msg.wa, attrs, includeDeviceIdentity, extraParams)

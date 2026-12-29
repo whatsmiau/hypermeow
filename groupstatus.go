@@ -10,6 +10,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"slices"
 
 	"go.mau.fi/util/random"
 	"google.golang.org/protobuf/proto"
@@ -292,13 +293,21 @@ func (cli *Client) RevokeGroupStatus(ctx context.Context, groupJID types.JID, id
 	return cli.SendMessage(ctx, groupJID, BuildGroupStatusRevoke(groupJID, id), extra...)
 }
 
-// withGroupStatusMeta marks the children of a message stanza as a group status update. A stanza
-// carries a single <meta>, so all existing ones are merged into the first: later nodes win over
-// earlier ones, and the group status flags win over all. Nodes passed in by the caller are left
-// untouched.
+// withGroupStatusMeta marks the children of a message stanza as a group status update. The group
+// status flags win over the attributes already in <meta>.
 func withGroupStatusMeta(content []waBinary.Node) []waBinary.Node {
+	return mergeMetaNodes(append(slices.Clone(content), waBinary.Node{Tag: "meta", Attrs: waBinary.Attrs{
+		groupStatusMetaFlag:   "true",
+		groupStatusMetaOrigin: groupStatusOrigin,
+	}}))
+}
+
+// mergeMetaNodes merges all <meta> nodes into the first, because a stanza carries a single one:
+// later attributes win over earlier ones, and children are kept in order. Nodes passed in by the
+// caller are left untouched.
+func mergeMetaNodes(content []waBinary.Node) []waBinary.Node {
 	merged := waBinary.Node{Tag: "meta", Attrs: make(waBinary.Attrs)}
-	result := make([]waBinary.Node, 0, len(content)+1)
+	result := make([]waBinary.Node, 0, len(content))
 	index := -1
 	for _, node := range content {
 		if node.Tag != "meta" {
@@ -310,15 +319,16 @@ func withGroupStatusMeta(content []waBinary.Node) []waBinary.Node {
 			result = append(result, merged)
 		}
 		maps.Copy(merged.Attrs, node.Attrs)
-		if node.Content != nil {
+		children, isList := node.Content.([]waBinary.Node)
+		previous, hadList := merged.Content.([]waBinary.Node)
+		if isList && hadList {
+			merged.Content = slices.Concat(previous, children)
+		} else if node.Content != nil {
 			merged.Content = node.Content
 		}
 	}
-	merged.Attrs[groupStatusMetaFlag] = "true"
-	merged.Attrs[groupStatusMetaOrigin] = groupStatusOrigin
-	if index < 0 {
-		return append(result, merged)
+	if index >= 0 {
+		result[index] = merged
 	}
-	result[index] = merged
 	return result
 }

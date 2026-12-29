@@ -38,10 +38,13 @@ func TestRetryKeepsEditAttribute(t *testing.T) {
 		ownRetry bool
 		receipt  any
 		edit     any
+		hide     bool
 		meta     waBinary.Attrs
 	}{
 		{name: "text", chat: chat, message: text()},
 		{name: "group text", chat: group, message: text()},
+		{name: "reaction", chat: chat, message: original.BuildReaction(chat, types.EmptyJID, "OLD", "x"), hide: true},
+		{name: "vote", chat: group, message: &waE2E.Message{PollUpdateMessage: &waE2E.PollUpdateMessage{}}, hide: true, meta: waBinary.Attrs{"polltype": "vote"}},
 		{name: "revoke", chat: chat, message: revoke(), edit: "7"},
 		{name: "revoke to own device", chat: chat, message: revoke(), ownRetry: true, edit: "7"},
 		{name: "admin revoke", chat: group, message: original.BuildRevoke(group, chat, "OLD"), edit: "8"},
@@ -52,6 +55,12 @@ func TestRetryKeepsEditAttribute(t *testing.T) {
 		{name: "event edit", chat: group, message: &waE2E.Message{SecretEncryptedMessage: &waE2E.SecretEncryptedMessage{
 			SecretEncType: waE2E.SecretEncryptedMessage_EVENT_EDIT.Enum(),
 		}}, edit: "1", meta: waBinary.Attrs{"event_type": "edit"}},
+		{name: "legacy status event edit", chat: group, message: &waE2E.Message{GroupStatusMessage: futureProof(&waE2E.Message{SecretEncryptedMessage: &waE2E.SecretEncryptedMessage{
+			SecretEncType: waE2E.SecretEncryptedMessage_EVENT_EDIT.Enum(),
+		}})}, edit: "1", meta: waBinary.Attrs{"event_type": "edit", groupStatusMetaFlag: "true"}},
+		{name: "legacy status vote", chat: group, message: &waE2E.Message{GroupStatusMessage: futureProof(&waE2E.Message{
+			PollUpdateMessage: &waE2E.PollUpdateMessage{},
+		})}, hide: true, meta: waBinary.Attrs{"polltype": "vote", groupStatusMetaFlag: "true"}},
 		{name: "explicit in receipt", chat: chat, message: revoke(), receipt: "1", edit: "1"},
 	}
 	for _, tt := range tests {
@@ -87,6 +96,26 @@ func TestRetryKeepsEditAttribute(t *testing.T) {
 				resent := sent.nodes[len(sent.nodes)-1]
 				if resent.Tag != "message" || resent.Attrs["edit"] != tt.edit {
 					t.Errorf("%s: resent %s with edit %v, want %v", name, resent.Tag, resent.Attrs["edit"], tt.edit)
+				}
+				hidden := resent.GetChildByTag("enc").Attrs["decrypt-fail"] == string(events.DecryptFailHide)
+				if want := tt.hide || tt.edit != nil; hidden != want {
+					t.Errorf("%s: decrypt-fail hidden = %v, want %v", name, hidden, want)
+				}
+				// The first send must agree with the retry.
+				cli.userDevicesCache = map[types.JID]deviceCache{chat: {devices: []types.JID{peer}}}
+				node, _, err := cli.prepareMessageNode(ctx, tt.chat, id, tt.message, []types.JID{chat}, []byte("hi"), nil, &MessageDebugTimings{}, nodeExtraParams{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				recipients := node.GetChildByTag("participants")
+				if len(recipients.GetChildren()) != 1 {
+					t.Fatalf("%s: first send has participants %v", name, recipients)
+				}
+				if got := recipients.GetChildByTag("to", "enc").Attrs["decrypt-fail"]; (got == string(events.DecryptFailHide)) != hidden {
+					t.Errorf("%s: first send has decrypt-fail %v, but the retry hides it: %v", name, got, hidden)
+				}
+				if tt.receipt == nil && node.Attrs["edit"] != tt.edit {
+					t.Errorf("%s: first send has edit %v, want %v", name, node.Attrs["edit"], tt.edit)
 				}
 				count, meta := countMetaNodes(resent.GetChildren())
 				if (count == 1) != (tt.meta != nil) || count > 1 {

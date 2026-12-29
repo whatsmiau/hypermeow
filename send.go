@@ -1089,11 +1089,19 @@ func (cli *Client) sendDM(
 	return phash, data, nil
 }
 
-func getTypeFromMessage(msg *waE2E.Message) string {
+// unwrapForClassification returns the content that the stanza type, edit and meta attributes
+// describe. Unlike events.UnwrapMessage, it also follows the legacy group status wrapper.
+func unwrapForClassification(msg *waE2E.Message) *waE2E.Message {
 	msg = events.UnwrapMessage(msg)
+	for msg.GetGroupStatusMessage().GetMessage() != nil {
+		msg = events.UnwrapMessage(msg.GroupStatusMessage.Message)
+	}
+	return msg
+}
+
+func getTypeFromMessage(msg *waE2E.Message) string {
+	msg = unwrapForClassification(msg)
 	switch {
-	case msg.GetGroupStatusMessage().GetMessage() != nil:
-		return getTypeFromMessage(msg.GroupStatusMessage.Message)
 	case msg.ReactionMessage != nil, msg.EncReactionMessage != nil:
 		return "reaction"
 	case msg.EventMessage != nil, msg.GetSecretEncryptedMessage().GetSecretEncType() == waE2E.SecretEncryptedMessage_EVENT_EDIT:
@@ -1110,10 +1118,8 @@ func getTypeFromMessage(msg *waE2E.Message) string {
 }
 
 func getMediaTypeFromMessage(msg *waE2E.Message) string {
-	msg = events.UnwrapMessage(msg)
+	msg = unwrapForClassification(msg)
 	switch {
-	case msg.GetGroupStatusMessage().GetMessage() != nil:
-		return getMediaTypeFromMessage(msg.GroupStatusMessage.Message)
 	case msg.ExtendedTextMessage != nil && msg.ExtendedTextMessage.Title != nil:
 		return "url"
 	case msg.ImageMessage != nil:
@@ -1281,12 +1287,10 @@ func getButtonAttributes(msg *waE2E.Message) waBinary.Attrs {
 const RemoveReactionText = ""
 
 func getEditAttribute(msg *waE2E.Message) types.EditAttribute {
-	msg = events.UnwrapMessage(msg)
+	msg = unwrapForClassification(msg)
 	switch {
 	case msg.GetSecretEncryptedMessage().GetSecretEncType() == waE2E.SecretEncryptedMessage_EVENT_EDIT:
 		return types.EditAttributeMessageEdit
-	case msg.GetGroupStatusMessage().GetMessage() != nil:
-		return getEditAttribute(msg.GroupStatusMessage.Message)
 	case msg.ProtocolMessage != nil && msg.ProtocolMessage.GetKey() != nil:
 		switch msg.ProtocolMessage.GetType() {
 		case waE2E.ProtocolMessage_REVOKE:
@@ -1308,6 +1312,13 @@ func getEditAttribute(msg *waE2E.Message) types.EditAttribute {
 		return types.EditAttributePinInChat
 	}
 	return types.EditAttributeEmpty
+}
+
+// hidesDecryptFail reports whether recipients should show nothing if they can't decrypt the
+// message, because it only changes another one.
+func hidesDecryptFail(msg *waE2E.Message) bool {
+	return getEditAttribute(msg) != types.EditAttributeEmpty || getTypeFromMessage(msg) == "reaction" ||
+		unwrapForClassification(msg).GetPollUpdateMessage() != nil
 }
 
 func (cli *Client) preparePeerMessageNode(
@@ -1437,7 +1448,7 @@ func (cli *Client) getMessageContent(
 	switch msgAttrs["type"] {
 	case "poll":
 		pollType := "creation"
-		if events.UnwrapMessage(message).GetPollUpdateMessage() != nil {
+		if unwrapForClassification(message).GetPollUpdateMessage() != nil {
 			pollType = "vote"
 		}
 		content = append(content, waBinary.Node{
@@ -1447,7 +1458,7 @@ func (cli *Client) getMessageContent(
 			},
 		})
 	case "event":
-		effectiveMessage := events.UnwrapMessage(message)
+		effectiveMessage := unwrapForClassification(message)
 		eventType := "creation"
 		if effectiveMessage.GetSecretEncryptedMessage().GetSecretEncType() == waE2E.SecretEncryptedMessage_EVENT_EDIT {
 			eventType = "edit"
@@ -1469,6 +1480,7 @@ func (cli *Client) getMessageContent(
 	if extraParams.additionalNodes != nil {
 		content = append(content, *extraParams.additionalNodes...)
 	}
+	content = mergeMetaNodes(content)
 	if events.IsGroupStatusMessage(message) {
 		// Done here rather than by the caller so that retries, which rebuild the
 		// node from the stored message, keep the group status markers too.
@@ -1539,9 +1551,8 @@ func (cli *Client) prepareMessageNode(
 	}
 	if editAttr := getEditAttribute(message); editAttr != "" {
 		attrs["edit"] = string(editAttr)
-		encAttrs["decrypt-fail"] = string(events.DecryptFailHide)
 	}
-	if msgType == "reaction" || message.GetPollUpdateMessage() != nil {
+	if hidesDecryptFail(message) {
 		encAttrs["decrypt-fail"] = string(events.DecryptFailHide)
 	}
 
