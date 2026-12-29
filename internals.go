@@ -824,8 +824,8 @@ func (int *DangerousInternalClient) AddRecentMessage(ctx context.Context, to typ
 	return int.c.addRecentMessage(ctx, to, id, wa, fb)
 }
 
-func (int *DangerousInternalClient) AddRecentMessageWithBiz(ctx context.Context, to types.JID, id types.MessageID, wa *waE2E.Message, fb *waMsgApplication.MessageApplication, bizNodes []waBinary.Node) error {
-	return int.c.addRecentMessageWithBiz(ctx, to, id, wa, fb, bizNodes)
+func (int *DangerousInternalClient) AddRecentMessageWithBiz(ctx context.Context, to types.JID, id types.MessageID, wa *waE2E.Message, fb *waMsgApplication.MessageApplication, bizNodes []waBinary.Node, meta *waBinary.Node) error {
+	return int.c.addRecentMessageWithBiz(ctx, to, id, wa, fb, bizNodes, meta)
 }
 
 func (int *DangerousInternalClient) GetRecentMessage(to types.JID, id types.MessageID) RecentMessage {

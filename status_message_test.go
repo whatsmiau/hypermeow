@@ -246,11 +246,13 @@ func TestGroupStatusWrapperIsNotAMentionOrReply(t *testing.T) {
 	content := &waE2E.Message{Conversation: proto.String("synthetic group status")}
 	for _, raw := range []*waE2E.Message{
 		{GroupStatusMessageV2: &waE2E.FutureProofMessage{Message: content}},
+		{GroupStatusMessage: &waE2E.FutureProofMessage{Message: content}},
+		{EphemeralMessage: futureProof(&waE2E.Message{GroupStatusMessage: futureProof(content)})},
 		{GroupStatusMentionMessage: &waE2E.FutureProofMessage{Message: content}},
 		{StatusMentionMessage: &waE2E.FutureProofMessage{Message: content}},
 	} {
 		evt := (&events.Message{Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: types.NewJID("120363000000001", types.GroupServer), IsGroup: true}}, RawMessage: raw}).UnwrapRaw()
-		isPublication := raw.GetGroupStatusMessageV2() != nil
+		isPublication := raw.GetGroupStatusMentionMessage() == nil && raw.GetStatusMentionMessage() == nil
 		if (evt.Info.StatusKind() == types.StatusKindGroup) != isPublication {
 			t.Fatal("mention classified as a publication")
 		}
@@ -277,23 +279,41 @@ func TestStatusReceiptPreservesClass(t *testing.T) {
 }
 
 func TestLegacyGroupStatusReceiptUsesPublicationClass(t *testing.T) {
-	cli, _, sent := newTestRemote(t)
-	own := types.NewJID("100000000001", types.HiddenUserServer)
-	cli.Store.ID = &own
-	group := types.NewJID("120363000000001", types.GroupServer)
-	info := types.MessageInfo{MessageSource: types.MessageSource{Chat: group, Sender: own, IsGroup: true}, ID: "authored-legacy-group"}
-	msg := &waE2E.Message{GroupStatusMessageV2: &waE2E.FutureProofMessage{Message: &waE2E.Message{Conversation: proto.String("authored publication")}}}
-	cli.handleDecryptedMessage(context.Background(), &info, msg, 0)
-	if info.StatusKind() != types.StatusKindGroup {
-		t.Fatal("receipt lost group publication context")
+	content := futureProof(&waE2E.Message{Conversation: proto.String("authored publication")})
+	for name, msg := range map[string]*waE2E.Message{
+		"current":          {GroupStatusMessageV2: content},
+		"legacy":           {GroupStatusMessage: content},
+		"ephemeral legacy": {EphemeralMessage: futureProof(&waE2E.Message{GroupStatusMessage: content})},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cli, _, sent := newTestRemote(t)
+			own := types.NewJID("100000000001", types.HiddenUserServer)
+			cli.Store.ID = &own
+			var received *events.Message
+			cli.AddEventHandler(func(evt any) { received, _ = evt.(*events.Message) })
+			group := types.NewJID("120363000000001", types.GroupServer)
+			info := types.MessageInfo{MessageSource: types.MessageSource{Chat: group, Sender: own, IsGroup: true}, ID: "authored-legacy-group"}
+			cli.handleDecryptedMessage(context.Background(), &info, msg, 0)
+			if info.StatusKind() != types.StatusKindGroup {
+				t.Fatal("receipt lost group publication context")
+			}
+			if received == nil || received.Info.StatusKind() != types.StatusKindGroup || received.Message.GetConversation() != "authored publication" {
+				t.Fatalf("event = %+v", received)
+			}
+			cli.sendMessageReceipt(context.Background(), &info, &waBinary.Node{Tag: "message", Attrs: waBinary.Attrs{"from": group, "participant": own, "id": string(info.ID)}})
+			if len(sent.nodes) != 1 || sent.nodes[0].Attrs["class"] != "status" {
+				t.Fatal("legacy group publication sent a chat receipt")
+			}
+			info.Chat, info.IsGroup = own, false
+			if info.StatusKind() != "" {
+				t.Fatal("group marker reclassified a direct chat")
+			}
+		})
 	}
-	cli.sendMessageReceipt(context.Background(), &info, &waBinary.Node{Tag: "message", Attrs: waBinary.Attrs{"from": group, "participant": own, "id": string(info.ID)}})
-	if len(sent.nodes) != 1 || sent.nodes[0].Attrs["class"] != "status" {
-		t.Fatal("legacy group publication sent a chat receipt")
-	}
-	info.Chat, info.IsGroup = own, false
-	if info.StatusKind() != "" {
-		t.Fatal("group marker reclassified a direct chat")
+	// The envelope alone doesn't make a direct message a publication.
+	direct := (&events.Message{RawMessage: &waE2E.Message{GroupStatusMessage: content}}).UnwrapRaw()
+	if direct.Info.IsGroupStatus {
+		t.Fatal("direct message classified as a publication")
 	}
 }
 

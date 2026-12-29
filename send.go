@@ -534,7 +534,7 @@ func (cli *Client) sendMessage(ctx context.Context, to types.JID, message *waE2E
 
 	// Peer message retries aren't implemented yet. Guarded sends are never cached for retry.
 	if !req.Peer && req.GuardedSend == nil {
-		err = cli.addRecentMessageWithBiz(ctx, to, req.ID, message, nil, callerBizNodes(req.AdditionalNodes))
+		err = cli.addRecentMessageWithBiz(ctx, to, req.ID, message, nil, callerBizNodes(req.AdditionalNodes), callerMetaNode(extraParams))
 		if err != nil {
 			if classifyDelivery {
 				err = &MessageStoreError{cause: err}
@@ -988,6 +988,9 @@ func (cli *Client) sendGroup(
 	if mediaType := getMediaTypeFromMessage(message); mediaType != "" {
 		skMsg.Attrs["mediatype"] = mediaType
 	}
+	if hidesDecryptFail(message) {
+		skMsg.Attrs["decrypt-fail"] = string(events.DecryptFailHide)
+	}
 	node.Content = append(node.GetChildren(), skMsg)
 	if cli.shouldIncludeReportingToken(message) && message.GetMessageContextInfo().GetMessageSecret() != nil {
 		node.Content = append(node.GetChildren(), cli.getMessageReportingToken(plaintext, message, ownID, to, id))
@@ -1089,18 +1092,8 @@ func (cli *Client) sendDM(
 	return phash, data, nil
 }
 
-// unwrapForClassification returns the content that the stanza type, edit and meta attributes
-// describe. Unlike events.UnwrapMessage, it also follows the legacy group status wrapper.
-func unwrapForClassification(msg *waE2E.Message) *waE2E.Message {
-	msg = events.UnwrapMessage(msg)
-	for msg.GetGroupStatusMessage().GetMessage() != nil {
-		msg = events.UnwrapMessage(msg.GroupStatusMessage.Message)
-	}
-	return msg
-}
-
 func getTypeFromMessage(msg *waE2E.Message) string {
-	msg = unwrapForClassification(msg)
+	msg = events.UnwrapMessage(msg)
 	switch {
 	case msg.ReactionMessage != nil, msg.EncReactionMessage != nil:
 		return "reaction"
@@ -1118,7 +1111,7 @@ func getTypeFromMessage(msg *waE2E.Message) string {
 }
 
 func getMediaTypeFromMessage(msg *waE2E.Message) string {
-	msg = unwrapForClassification(msg)
+	msg = events.UnwrapMessage(msg)
 	switch {
 	case msg.ExtendedTextMessage != nil && msg.ExtendedTextMessage.Title != nil:
 		return "url"
@@ -1287,7 +1280,7 @@ func getButtonAttributes(msg *waE2E.Message) waBinary.Attrs {
 const RemoveReactionText = ""
 
 func getEditAttribute(msg *waE2E.Message) types.EditAttribute {
-	msg = unwrapForClassification(msg)
+	msg = events.UnwrapMessage(msg)
 	switch {
 	case msg.GetSecretEncryptedMessage().GetSecretEncType() == waE2E.SecretEncryptedMessage_EVENT_EDIT:
 		return types.EditAttributeMessageEdit
@@ -1318,7 +1311,7 @@ func getEditAttribute(msg *waE2E.Message) types.EditAttribute {
 // message, because it only changes another one.
 func hidesDecryptFail(msg *waE2E.Message) bool {
 	return getEditAttribute(msg) != types.EditAttributeEmpty || getTypeFromMessage(msg) == "reaction" ||
-		unwrapForClassification(msg).GetPollUpdateMessage() != nil
+		events.UnwrapMessage(msg).GetPollUpdateMessage() != nil
 }
 
 func (cli *Client) preparePeerMessageNode(
@@ -1401,6 +1394,23 @@ func callerBizNodes(additional *[]waBinary.Node) []waBinary.Node {
 	return biz
 }
 
+// callerMetaNode returns what the caller put in <meta>, or nil if there is none.
+func callerMetaNode(extraParams nodeExtraParams) *waBinary.Node {
+	var nodes []waBinary.Node
+	if extraParams.metaNode != nil {
+		nodes = append(nodes, *extraParams.metaNode)
+	}
+	if extraParams.additionalNodes != nil {
+		nodes = append(nodes, *extraParams.additionalNodes...)
+	}
+	for _, node := range mergeMetaNodes(nodes) {
+		if node.Tag == "meta" && (len(node.Attrs) > 0 || node.Content != nil) {
+			return &node
+		}
+	}
+	return nil
+}
+
 func cloneNodes(nodes []waBinary.Node) []waBinary.Node {
 	if nodes == nil {
 		return nil
@@ -1445,30 +1455,24 @@ func (cli *Client) getMessageContent(
 	if includeIdentity {
 		content = append(content, cli.makeDeviceIdentityNode())
 	}
+	var classification waBinary.Attrs
 	switch msgAttrs["type"] {
 	case "poll":
 		pollType := "creation"
-		if unwrapForClassification(message).GetPollUpdateMessage() != nil {
+		if events.UnwrapMessage(message).GetPollUpdateMessage() != nil {
 			pollType = "vote"
 		}
-		content = append(content, waBinary.Node{
-			Tag: "meta",
-			Attrs: waBinary.Attrs{
-				"polltype": pollType,
-			},
-		})
+		classification = waBinary.Attrs{"polltype": pollType}
 	case "event":
-		effectiveMessage := unwrapForClassification(message)
+		effectiveMessage := events.UnwrapMessage(message)
 		eventType := "creation"
 		if effectiveMessage.GetSecretEncryptedMessage().GetSecretEncType() == waE2E.SecretEncryptedMessage_EVENT_EDIT {
 			eventType = "edit"
 		}
-		content = append(content, waBinary.Node{
-			Tag: "meta",
-			Attrs: waBinary.Attrs{
-				"event_type": eventType,
-			},
-		})
+		classification = waBinary.Attrs{"event_type": eventType}
+	}
+	if classification != nil {
+		content = append(content, waBinary.Node{Tag: "meta", Attrs: classification})
 	}
 
 	if extraParams.botNode != nil {
@@ -1479,6 +1483,10 @@ func (cli *Client) getMessageContent(
 	}
 	if extraParams.additionalNodes != nil {
 		content = append(content, *extraParams.additionalNodes...)
+	}
+	if classification != nil {
+		// Repeated at the end so that the caller's nodes can't contradict the message.
+		content = append(content, waBinary.Node{Tag: "meta", Attrs: classification})
 	}
 	content = mergeMetaNodes(content)
 	if events.IsGroupStatusMessage(message) {

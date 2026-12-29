@@ -209,7 +209,7 @@ func TestCallerBizNodesDeepCopy(t *testing.T) {
 	chat := types.NewJID("5511999999999", types.DefaultUserServer)
 	cli := newRetryTestClient()
 	additional := []waBinary.Node{nativeFlowBizCopy()}
-	if err := cli.addRecentMessageWithBiz(ctx, chat, "MSGID", docWithCaption(testButtons()), nil, callerBizNodes(&additional)); err != nil {
+	if err := cli.addRecentMessageWithBiz(ctx, chat, "MSGID", docWithCaption(testButtons()), nil, callerBizNodes(&additional), nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -265,7 +265,7 @@ func TestRetryReplaysCallerBizNode(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			cli := newRetryTestClient()
 			additional := []waBinary.Node{tt.caller}
-			if err := cli.addRecentMessageWithBiz(ctx, tt.chat, "MSGID", tt.message(), nil, callerBizNodes(&additional)); err != nil {
+			if err := cli.addRecentMessageWithBiz(ctx, tt.chat, "MSGID", tt.message(), nil, callerBizNodes(&additional), nil); err != nil {
 				t.Fatal(err)
 			}
 			rm, err := cli.getMessageForRetry(ctx, &events.Receipt{MessageSource: types.MessageSource{Chat: tt.chat}}, "MSGID")
@@ -419,7 +419,7 @@ func TestRetryRefusesButtonsWithoutCallerBizNode(t *testing.T) {
 
 	original := newClient(true)
 	biz := []waBinary.Node{nativeFlowBiz}
-	if err := original.addRecentMessageWithBiz(ctx, chat, "BUTTONS", docWithCaption(testButtons()), nil, callerBizNodes(&biz)); err != nil {
+	if err := original.addRecentMessageWithBiz(ctx, chat, "BUTTONS", docWithCaption(testButtons()), nil, callerBizNodes(&biz), nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := original.addRecentMessage(ctx, chat, "LIST", docWithCaption(testList()), nil); err != nil {

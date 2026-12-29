@@ -465,8 +465,8 @@ func unwrapAssociatedChild(child *waE2E.Message, wrapperCtx *waE2E.MessageContex
 func IsGroupStatusMessage(rawMessage *waE2E.Message) bool {
 	evt := &Message{RawMessage: rawMessage}
 	evt.Info.Chat.Server = types.GroupServer
-	inner := unwrapRawMessage(evt)
-	return evt.Info.IsGroupStatus || inner.GetGroupStatusMessage().GetMessage() != nil
+	unwrapRawMessage(evt)
+	return evt.Info.IsGroupStatus
 }
 
 func unwrapRawMessage(evt *Message) *waE2E.Message {
@@ -488,6 +488,11 @@ func unwrapRawMessage(evt *Message) *waE2E.Message {
 				evt.Info.IsGroupStatus = true
 			}
 			evt.Message = current.GetGroupStatusMessageV2().GetMessage()
+		case current.GetGroupStatusMessage().GetMessage() != nil:
+			if evt.Info.Chat.Server == types.GroupServer {
+				evt.Info.IsGroupStatus = true
+			}
+			evt.Message = current.GetGroupStatusMessage().GetMessage()
 		case current.GetAssociatedChildMessage().GetMessage() != nil:
 			evt.Message = unwrapAssociatedChild(current.GetAssociatedChildMessage().GetMessage(), current.GetMessageContextInfo())
 			evt.IsAssociatedChild = true

@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"slices"
 	"time"
 
 	"github.com/polymorfa/libsignal-protocol-go/ecc"
@@ -50,7 +51,13 @@ type RecentMessage struct {
 	// if they need the caller's (see buttonsNeedCallerBizNode).
 	// A pointer, so that RecentMessage stays comparable.
 	bizNodes *[]waBinary.Node
+	// meta is the caller's <meta>, kept in the in-memory cache and in the retry store.
+	meta *waBinary.Node
 }
+
+// recentMessageFormatWithMeta is a "wa" payload preceded by the length of the caller's <meta>
+// and the node itself. Messages without one are still saved as "wa".
+const recentMessageFormatWithMeta = "wa+meta"
 
 var (
 	RetryReasonUnknownError                 = 0
@@ -105,10 +112,10 @@ func (rm RecentMessage) IsEmpty() bool {
 }
 
 func (cli *Client) addRecentMessage(ctx context.Context, to types.JID, id types.MessageID, wa *waE2E.Message, fb *waMsgApplication.MessageApplication) error {
-	return cli.addRecentMessageWithBiz(ctx, to, id, wa, fb, nil)
+	return cli.addRecentMessageWithBiz(ctx, to, id, wa, fb, nil, nil)
 }
 
-func (cli *Client) addRecentMessageWithBiz(ctx context.Context, to types.JID, id types.MessageID, wa *waE2E.Message, fb *waMsgApplication.MessageApplication, bizNodes []waBinary.Node) error {
+func (cli *Client) addRecentMessageWithBiz(ctx context.Context, to types.JID, id types.MessageID, wa *waE2E.Message, fb *waMsgApplication.MessageApplication, bizNodes []waBinary.Node, meta *waBinary.Node) error {
 	var payload []byte
 	var format string
 	var err error
@@ -118,6 +125,12 @@ func (cli *Client) addRecentMessageWithBiz(ctx context.Context, to types.JID, id
 	} else if fb != nil {
 		payload, err = proto.Marshal(fb)
 		format = "fb"
+	}
+	if err == nil && wa != nil && meta != nil {
+		var metaPayload []byte
+		metaPayload, err = waBinary.Marshal(*meta)
+		payload = slices.Concat(binary.AppendUvarint(nil, uint64(len(metaPayload))), metaPayload, payload)
+		format = recentMessageFormatWithMeta
 	}
 	if err != nil {
 		return fmt.Errorf("failed to marshal message for retry cache: %w", err)
@@ -215,6 +228,19 @@ func parseRecentMessage(format string, buf []byte) (*RecentMessage, error) {
 	var rm RecentMessage
 	var err error
 	switch format {
+	case recentMessageFormatWithMeta:
+		length, size := binary.Uvarint(buf)
+		if size <= 0 || length > uint64(len(buf)-size) {
+			return nil, errors.New("invalid meta length in retry store")
+		}
+		metaPayload, waPayload := buf[size:size+int(length)], buf[size+int(length):]
+		if metaPayload, err = waBinary.Unpack(metaPayload); err != nil {
+			return nil, fmt.Errorf("failed to unpack meta in retry store: %w", err)
+		} else if rm.meta, err = waBinary.Unmarshal(metaPayload); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal meta in retry store: %w", err)
+		}
+		rm.wa = &waE2E.Message{}
+		err = proto.Unmarshal(waPayload, rm.wa)
 	case "wa":
 		rm.wa = &waE2E.Message{}
 		err = proto.Unmarshal(buf, rm.wa)
@@ -703,9 +729,9 @@ func (cli *Client) sendRetryReceipt(ctx context.Context, node *waBinary.Node, in
 }
 
 // getRetryMessageContent rebuilds the content of a retried WA message, replaying
-// the caller's biz nodes from the original send so the retry matches it.
+// the caller's biz and meta nodes from the original send so the retry matches it.
 func (cli *Client) getRetryMessageContent(encrypted waBinary.Node, msg *RecentMessage, attrs waBinary.Attrs, includeDeviceIdentity bool) []waBinary.Node {
-	var extraParams nodeExtraParams
+	extraParams := nodeExtraParams{metaNode: msg.meta}
 	if msg.bizNodes != nil {
 		biz := cloneNodes(*msg.bizNodes)
 		extraParams.additionalNodes = &biz
