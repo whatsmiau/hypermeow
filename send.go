@@ -1683,7 +1683,8 @@ func (cli *Client) encryptMessageForDevices(
 
 	var pnDevices []types.JID
 	for _, jid := range allDevices {
-		if jid.Server == types.DefaultUserServer {
+		// This device is skipped below, so a missing LID must not cause a lookup.
+		if jid.Server == types.DefaultUserServer && jid != ownJID {
 			pnDevices = append(pnDevices, jid)
 		}
 	}
