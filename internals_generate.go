@@ -135,11 +135,23 @@ func main() {
 	exerrors.PanicIfNotNil(file.Close())
 }
 
+// skipped methods are not generated.
+var skipped = map[string]bool{
+	// Written by hand in internals_compat.go, to keep their published signatures.
+	"downloadAndDecryptToFile":                        true,
+	"downloadPossiblyEncryptedMediaWithRetriesToFile": true,
+	"downloadMediaToFile":                             true,
+	"downloadEncryptedMediaToFile":                    true,
+	"sendRetryReceipt":                                true,
+	// Returns holding a lock that callers outside the package can't release.
+	"rLockSocket": true,
+}
+
 func processFile(f *ast.File) {
 	ast.Inspect(f, func(node ast.Node) (retVal bool) {
 		retVal = true
 		funcDecl, ok := node.(*ast.FuncDecl)
-		if !ok || funcDecl.Name.IsExported() {
+		if !ok || funcDecl.Name.IsExported() || skipped[funcDecl.Name.Name] {
 			return
 		}
 		if funcDecl.Recv == nil || len(funcDecl.Recv.List) == 0 || len(funcDecl.Recv.List[0].Names) == 0 ||

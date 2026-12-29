@@ -64,7 +64,8 @@ type preKeyUploadOptions struct {
 }
 
 // limitedPreKeyStore is implemented by stores that can't hold a full batch on top of
-// the keys they keep, such as the one for guests.
+// the keys they keep, such as the one for guests. The count must be between 1 and
+// wantedLocalPreKeyCount; with any other value nothing is uploaded.
 type limitedPreKeyStore interface {
 	RegularPreKeyUploadCount() int
 }
@@ -86,6 +87,10 @@ func (cli *Client) uploadPreKeysWith(ctx context.Context, opts preKeyUploadOptio
 			wantedCount = WantedPreKeyCount
 		} else if limited, ok := cli.Store.PreKeys.(limitedPreKeyStore); ok {
 			wantedCount = limited.RegularPreKeyUploadCount()
+			if wantedCount < 1 || wantedCount > wantedLocalPreKeyCount {
+				cli.Log.Errorf("Not uploading prekeys: store asked for an invalid batch of %d", wantedCount)
+				return
+			}
 		}
 	}
 	if !opts.repair && cli.lastPreKeyUpload.Add(10*time.Minute).After(time.Now()) {
@@ -100,6 +105,9 @@ func (cli *Client) uploadPreKeysWith(ctx context.Context, opts preKeyUploadOptio
 	preKeys, err := cli.Store.PreKeys.GetOrGenPreKeys(ctx, uint32(wantedCount))
 	if err != nil {
 		cli.Log.Errorf("Failed to get prekeys to upload: %v", err)
+		return
+	} else if len(preKeys) == 0 {
+		cli.Log.Errorf("Not uploading prekeys: store returned none of the %d requested", wantedCount)
 		return
 	}
 	cli.Log.Infof("Uploading %d new prekeys to server", len(preKeys))

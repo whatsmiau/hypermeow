@@ -1041,7 +1041,9 @@ func TestGuestClientRefillsPreKeys(t *testing.T) {
 	ctx := t.Context()
 
 	// There is no connection, so the keys are generated and then stay pending.
-	cli.DangerousInternals().UploadPreKeys(ctx, true)
+	//lint:ignore SA1019 The refill has to go through the client, which picks the batch size.
+	upload := cli.DangerousInternals().UploadPreKeys
+	upload(ctx, true)
 	if len(m.preKeys) != 812 {
 		t.Fatalf("initial upload prepared %d keys, want 812", len(m.preKeys))
 	}
@@ -1059,7 +1061,7 @@ func TestGuestClientRefillsPreKeys(t *testing.T) {
 		}
 	}
 	now = now.Add(11 * time.Minute)
-	cli.DangerousInternals().UploadPreKeys(ctx, false)
+	upload(ctx, false)
 	if len(m.preKeys) != 562 {
 		t.Fatalf("store has %d keys after the refill, want 512 kept and 50 new", len(m.preKeys))
 	}

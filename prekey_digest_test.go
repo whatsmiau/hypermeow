@@ -347,3 +347,59 @@ func TestParsePreKeyDigestRejectsMalformedHash(t *testing.T) {
 		t.Fatalf("malformed <pq_list> should be absent: %+v %v", d, err)
 	}
 }
+
+type limitedDigestStore struct {
+	digestStore
+	count  int
+	empty  bool
+	marked *int
+}
+
+func (s limitedDigestStore) RegularPreKeyUploadCount() int { return s.count }
+
+func (s limitedDigestStore) GetOrGenPreKeys(ctx context.Context, count uint32) ([]*keys.PreKey, error) {
+	if s.empty {
+		return nil, nil
+	}
+	return s.digestStore.GetOrGenPreKeys(ctx, count)
+}
+
+func (s limitedDigestStore) MarkPreKeysAsUploaded(context.Context, uint32) error {
+	*s.marked++
+	return nil
+}
+
+func TestPreKeyUploadRefusesInvalidBatches(t *testing.T) {
+	tests := []struct {
+		name    string
+		count   int
+		empty   bool
+		initial bool
+		uploads int
+	}{
+		{"zero", 0, false, false, 0},
+		{"negative", -1, false, false, 0},
+		{"above the limit", wantedLocalPreKeyCount + 1, false, false, 0},
+		{"empty batch", 50, true, false, 0},
+		{"empty initial batch", 50, true, true, 0},
+		{"smallest", 1, false, false, 1},
+		{"largest", wantedLocalPreKeyCount, false, false, 1},
+		{"initial ignores the regular count", 0, false, true, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cli, mem, kyber := newDigestClient(t, PQSignalGates{})
+			kyber.migrated = true
+			marked := 0
+			cli.Store.PreKeys = limitedDigestStore{digestStore{pqMemStore{mem, kyber}}, tt.count, tt.empty, &marked}
+			sent := installIQResponder(t, cli, func(node *waBinary.Node) *waBinary.Node { return iqResult(node) })
+			cli.uploadPreKeysWith(t.Context(), preKeyUploadOptions{initial: tt.initial, skipPQ: true})
+			if got := uploadSETs(sent); got != tt.uploads || marked != tt.uploads {
+				t.Fatalf("uploads=%d marked=%d, want %d", got, marked, tt.uploads)
+			}
+			if tt.uploads == 0 && (len(sent.iqs()) != 0 || !kyber.migrated || !cli.lastPreKeyUpload.IsZero()) {
+				t.Fatalf("refused batch changed state: iqs=%d migrated=%v last=%v", len(sent.iqs()), kyber.migrated, cli.lastPreKeyUpload)
+			}
+		})
+	}
+}
