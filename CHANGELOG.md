@@ -31,6 +31,7 @@ All notable HyperMeow changes are documented here. HyperMeow uses commit pseudo-
 - Report WhatsApp Web version `2.3000.1059353698`.
 - Keep provider response text out of displayed guest registration errors while retaining explicit diagnostics.
 
+- Run database upgrades in one transaction, and one at a time on PostgreSQL, so a failed upgrade leaves the previous schema and concurrent opens no longer collide.
 - Bound guest Signal identities, sessions and sender keys before retaining peer data.
 
 - Redact malformed call-link and registration URLs from returned errors, including reflected redirect locations.
