@@ -29,6 +29,7 @@ All notable HyperMeow changes are documented here. HyperMeow uses commit pseudo-
 - Stop reading a media upload response after 64 KiB. `Upload`, `UploadReader` and the newsletter uploads return an error for a larger response instead of decoding a body of any size.
 - Keep provider response text out of displayed guest registration errors while retaining explicit diagnostics.
 
+- Run database upgrades in one transaction, and one at a time on PostgreSQL, so a failed upgrade leaves the previous schema and concurrent opens no longer collide.
 - Bound guest Signal identities, sessions and sender keys before retaining peer data.
 
 - Redact malformed call-link and registration URLs from returned errors, including reflected redirect locations.
